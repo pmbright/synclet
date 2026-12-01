@@ -48,6 +48,7 @@ access key are not logged.
 | `qbo_exporter.py` | QuickBooks invoice creation, reconciliation, and export history |
 | `qbo_token_store.py` | Existing QuickBooks token refresh and persistence |
 | `stock_sync.py` | QuickBooks inventory reads and Magento REST stock updates |
+| `stock_import.py` | Preview/apply CSV stock counts to existing QuickBooks inventory |
 | `qbo_auth.py` | Manual authorization/recovery helper, formerly `qbo_auth_test.py` |
 | `scripts/create_db.sql` | Optional initial database/user provisioning |
 | `tests/` | Offline regression tests with synthetic data |
@@ -195,6 +196,77 @@ combined cron command can replace the invoice-only entry (it has not been instal
 Preview the CSV first, especially zero quantities and backorders, before enabling
 `--apply` for all products. A missing Magento REST token fails before QuickBooks
 authentication is attempted.
+
+## Import counted stock from a spreadsheet CSV
+
+`stock-import` reads a CSV file and **replaces** the quantities on existing active
+QuickBooks inventory products, matched by SKU. It never creates products and does
+not import spreadsheet prices, costs, descriptions or account mappings. The
+current QuickBooks item is read immediately before an update, preserving those
+existing fields and using its `SyncToken` to detect concurrent edits.
+
+For the supplied file, preview the 30 November 2026 stock count with:
+
+```sh
+cd /home/rocky/synclet
+flock -n /tmp/synclet.lock /usr/bin/python synclet.py stock-import \
+  /home/rocky/tmp/bbwear-products-20261122-james.csv --date 30/11/2026
+```
+
+Add `--apply` to write after reviewing the CSV report. ISO dates such as
+`--date 2026-11-30` are also accepted. To append progress and the final summary
+to the existing application log when applying:
+
+```sh
+flock -n /tmp/synclet.lock /usr/bin/python synclet.py stock-import \
+  /home/rocky/tmp/bbwear-products-20261122-james.csv --date 30/11/2026 --apply \
+  >> logs/synclet.log 2>&1
+```
+
+Run this from the application directory, with `logs/` already present.
+The date must not be in the future or precede
+the item's inventory start date. Per-row `Quantity as-of Date` values, if present,
+must agree with `--date`. This sets the supplied totals and dates the adjustment;
+it does not calculate a historical stock balance or deduct subsequent sales from
+the spreadsheet count.
+
+Default columns are `SKU` and `Quantity on Hand`. Set `--sku-column` and
+`--quantity-column` for other headings. `Type=Stock`/`Inventory` rows are included;
+`Service` and `Non-stock` rows are skipped. Blank stock quantities are also skipped
+with a warning and leave the item unchanged; they never mean zero. Invalid numbers,
+duplicate CSV SKUs, missing/ambiguous QBO matches and invalid dates are errors.
+Any preflight error prevents all writes. Zero, negative and fractional counts
+are supported. There is no Excel workbook reader; export `.xlsx`/`.xls` files as CSV.
+
+Reports and private per-import state are stored under `logs/stock-import/`. The
+identity includes the company, date and complete set of SKU/count pairs. Completed
+rows, including rows already matching the count, are not applied again on a rerun
+of that same stocktake. **Retain the JSON state files**: they prevent stale counts
+being reapplied after later sales. State/report files contain no OAuth tokens.
+
+Each write's payload and stable QuickBooks `requestid` are saved before sending it.
+An interrupted run resumes the original pending request with the same payload/ID,
+instead of recalculating and blindly sending a second adjustment. Partial results
+are reported and successfully applied rows are skipped when rerun. Unexpected API
+responses or a reused request rejected by QBO require review; a nonzero exit code
+means the import did not fully complete. Do not delete state files to force retries.
+
+For this UK installation, the implementation targets the Item resource with `QtyOnHand` and
+the adjustment date in `InvStartDate`, preserving the rest of the read item and
+using `include=donotupdateaccountontxns`. The 30 November 2026 stocktake was
+successfully applied: 158 products updated with no errors, and a fresh read of
+QuickBooks confirmed all 877 imported quantities matched the CSV. The initial
+write was also checked for preserved product fields, and the user verified the import.
+It does not use the dedicated Inventory
+Adjustment endpoint, which Intuit documents as US-only. This creates a stock
+adjustment, not a supplier bill or purchase receipt. References:
+[Item API](https://developer.intuit.com/app/developer/qbo/docs/api/accounting/all-entities/Item),
+[Inventory Adjustment limits](https://static.developer.intuit.com/output_html/qbo/docs/workflows/manage-inventory/inventory-adjustment.html),
+[request IDs](https://static.developer.intuit.com/output_html/qbo/docs/learn/learn-basic-field-definitions.html).
+
+Use the same external `/tmp/synclet.lock` as the hourly invoice/stock jobs. Importing
+does not directly call Magento; the normal stock-sync job will pick up the updated
+QuickBooks quantities. No import schedule is installed automatically.
 
 ## Offline tests
 
