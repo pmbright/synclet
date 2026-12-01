@@ -81,7 +81,7 @@ class CsvTests(unittest.TestCase):
                     ['BB-2', 'Stock', '3', '', '', '', '']],
                    ['SKU', 'Type', 'Quantity on Hand', 'Sales Price / Rate', 'Purchase Cost',
                     'Price / Rate Includes Tax', 'Purchase Cost Includes Tax'])
-        rows, skipped = app.read_counts(self.path, WHEN)
+        rows, skipped = app.read_counts(self.path, WHEN, update='quantity,cost,price')
         self.assertEqual(skipped, 0)
         self.assertEqual(rows[0]['target_qty'], '')
         self.assertEqual(rows[0]['target_price'], '0')
@@ -96,10 +96,35 @@ class CsvTests(unittest.TestCase):
             with self.subTest(value=value):
                 self.write([['BB-1', 'Stock', '3', value]],
                            ['SKU', 'Type', 'Quantity on Hand', 'Purchase Cost'])
-                with self.assertRaises(app.SyncError): app.read_counts(self.path, WHEN)
+                with self.assertRaises(app.SyncError): app.read_counts(self.path, WHEN, update='cost')
         self.write([['BB-1', '3', '10', 'perhaps']],
                    ['SKU', 'Quantity on Hand', 'Sales Price / Rate', 'Price / Rate Includes Tax'])
-        with self.assertRaises(app.SyncError): app.read_counts(self.path, WHEN)
+        with self.assertRaises(app.SyncError): app.read_counts(self.path, WHEN, update='price')
+
+    def test_selection_ignores_unselected_values_and_quantity_dates(self):
+        self.write([['BB-1', 'invalid quantity', 'not a date', '=invalid price', '9.9029']],
+                   ['SKU', 'Quantity on Hand', 'Quantity as-of Date', 'Sales Price / Rate', 'Purchase Cost'])
+        rows, skipped = app.read_counts(self.path, WHEN, update='cost')
+        self.assertEqual(skipped, 0)
+        self.assertEqual(rows, [{'row': 2, 'sku': 'BB-1', 'target_qty': '', 'target_cost': '9.9029'}])
+
+    def test_cost_and_price_selection_does_not_require_quantity_column(self):
+        self.write([['BB-1', '5', '12']], ['SKU', 'Purchase Cost', 'Sales Price / Rate'])
+        rows, _ = app.read_counts(self.path, WHEN, update='cost,price')
+        self.assertEqual(rows[0]['target_qty'], '')
+        self.assertEqual(rows[0]['target_cost'], '5')
+        self.assertEqual(rows[0]['target_price'], '12')
+
+    def test_missing_selected_column_fails_instead_of_silently_skipping(self):
+        self.write([['BB-1', '5']], ['SKU', 'Quantity on Hand'])
+        with self.assertRaisesRegex(app.SyncError, 'Purchase Cost'):
+            app.read_counts(self.path, WHEN, update='cost')
+
+    def test_default_selection_leaves_price_columns_unread(self):
+        self.write([['BB-1', '5', '=invalid', 'bad']],
+                   ['SKU', 'Quantity on Hand', 'Purchase Cost', 'Sales Price / Rate'])
+        rows, _ = app.read_counts(self.path, WHEN)
+        self.assertEqual(rows, [{'row': 2, 'sku': 'BB-1', 'target_qty': '5'}])
 
 
 class ImportTests(unittest.TestCase):
@@ -221,9 +246,26 @@ class ImportTests(unittest.TestCase):
         with patch('stock_import.run_stock_import', return_value=0) as run, patch('synclet.Synclet') as invoice, patch('stock_sync.run_stock_sync') as stock:
             self.assertEqual(synclet.main(['stock-import', 'counts.csv', '--date', '30/11/2026']), 0)
         run.assert_called_once_with('counts.csv', '30/11/2026', apply=False,
-                                    sku_column='SKU', quantity_column='Quantity on Hand')
+                                    sku_column='SKU', quantity_column='Quantity on Hand', update=('quantity',))
         invoice.assert_not_called()
         stock.assert_not_called()
+
+    def test_cli_cost_price_only_apply_does_not_start_magento_stock_sync(self):
+        import synclet
+        with patch('stock_import.run_stock_import', return_value=0) as run, patch('stock_sync.run_stock_sync') as stock:
+            self.assertEqual(synclet.main(['stock-import', 'counts.csv', '--date', WHEN,
+                                          '--update=cost,price', '--apply']), 0)
+        self.assertEqual(run.call_args.kwargs['update'], ('cost', 'price'))
+        stock.assert_not_called()
+
+    def test_cli_rejects_invalid_update_selection_before_starting_import(self):
+        import synclet
+        for value in ('', 'cost,', 'cost,cost', 'price,unknown'):
+            with self.subTest(value=value), patch('stock_import.run_stock_import') as run, patch('sys.stderr', new=io.StringIO()):
+                with self.assertRaises(SystemExit) as error:
+                    synclet.main(['stock-import', 'counts.csv', '--date', WHEN, '--update=' + value])
+                self.assertEqual(error.exception.code, 2)
+                run.assert_not_called()
 
     def test_live_import_syncs_magento_only_after_qbo_success(self):
         import synclet
@@ -262,6 +304,30 @@ class PriceImportTests(unittest.TestCase):
 
     setUp = ImportTests.setUp
     run_import = ImportTests.run_import
+
+    def test_selected_cost_or_price_is_the_only_monetary_field_sent(self):
+        source = self.path / 'selection.csv'
+        with source.open('w', newline='') as handle:
+            writer = csv.writer(handle)
+            writer.writerow(['SKU', 'Quantity on Hand', 'Purchase Cost', 'Sales Price / Rate'])
+            writer.writerow(['BB-1', '999', '9.9029', '35'])
+        for selection, expected in [('cost', {'PurchaseCost': 9.9029}),
+                                    ('price', {'UnitPrice': 35}),
+                                    ('cost,price', {'PurchaseCost': 9.9029, 'UnitPrice': 35})]:
+            with self.subTest(selection=selection):
+                counts, _ = app.read_counts(source, WHEN, update=selection)
+                directory = self.path / selection
+                directory.mkdir()
+                updated = item(qty=7)
+                updated.update(expected)
+                self.client.item.return_value = item(qty=7)
+                self.client.update.return_value = updated
+                self.client.update.reset_mock()
+                code = app.import_counts(self.client, counts, WHEN, directory, io.StringIO(), apply=True)
+                self.assertEqual(code, 0)
+                self.client.update.assert_called_once()
+                payload = self.client.update.call_args.args[0]
+                self.assertEqual(payload, {'Id': '1', 'SyncToken': '4', 'sparse': True, **expected})
 
     def test_price_preview_shows_old_and_new_values_without_writes(self):
         self.counts[0].update(target_qty='5', target_price='35', target_cost='9.9029')

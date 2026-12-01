@@ -22,6 +22,17 @@ PRICE_FIELDS = (
 )
 
 
+def update_fields(value):
+    """Validate and canonicalize the explicit set of CSV values to import."""
+    values = value.split(',') if isinstance(value, str) else list(value)
+    values = [field.strip().lower() for field in values]
+    if not values or any(field not in ('quantity', 'cost', 'price') for field in values):
+        raise SyncError('Use quantity, cost, price, or a comma-separated list such as cost,price')
+    if len(values) != len(set(values)):
+        raise SyncError('Each --update field may be specified only once')
+    return tuple(field for field in ('quantity', 'cost', 'price') if field in values)
+
+
 def adjustment_date(value):
     for pattern in ('%Y-%m-%d', '%d/%m/%Y'):
         try:
@@ -65,16 +76,22 @@ def included_tax(value, label):
     raise SyncError(f'{label}: expected Yes/No or True/False')
 
 
-def read_counts(path, when, sku_column='SKU', quantity_column='Quantity on Hand'):
+def read_counts(path, when, sku_column='SKU', quantity_column='Quantity on Hand', update='quantity'):
     """Ignore service/non-stock rows; blank quantity/price cells never mean zero."""
+    selected = update_fields(update)
     counts, seen, skipped = [], set(), 0
     with Path(path).open(encoding='utf-8-sig', newline='') as handle:
         reader = csv.DictReader(handle)
         headers = reader.fieldnames or []
         if len(headers) != len(set(headers)):
             raise SyncError('CSV contains duplicate column headings')
-        if sku_column not in headers or quantity_column not in headers:
-            raise SyncError(f'CSV must contain {sku_column!r} and {quantity_column!r} columns')
+        required = [sku_column]
+        if 'quantity' in selected:
+            required.append(quantity_column)
+        required.extend(column for target, _, column, _, _ in PRICE_FIELDS if target[7:] in selected)
+        missing = [column for column in required if column not in headers]
+        if missing:
+            raise SyncError('CSV is missing selected columns: ' + ', '.join(missing))
         for line, row in enumerate(reader, 2):
             if not any(value for value in row.values()):
                 continue
@@ -95,19 +112,19 @@ def read_counts(path, when, sku_column='SKU', quantity_column='Quantity on Hand'
             count = {'row': line, 'sku': sku, 'target_qty': ''}
             label = f'CSV row {line}, SKU {sku!r}'
             for target, field, column, tax_field, tax_column in PRICE_FIELDS:
-                if (row.get(column) or '').strip():
+                if target[7:] in selected and (row.get(column) or '').strip():
                     count[target] = str(money(row[column], f'{label}, {column}'))
                     if (row.get(tax_column) or '').strip():
                         count[tax_field] = included_tax(row[tax_column], f'{label}, {tax_column}')
-            if (row.get(quantity_column) or '').strip():
+            if 'quantity' in selected and (row.get(quantity_column) or '').strip():
                 count['target_qty'] = str(quantity(row[quantity_column], label))
-            else:
+            elif 'quantity' in selected:
                 LOG.warning('CSV row %d, SKU %r has a blank stock count; quantity left unchanged', line, sku)
-                if not any(target in count for target, *_ in PRICE_FIELDS):
-                    skipped += 1
-                    continue
+            if not count['target_qty'] and not any(target in count for target, *_ in PRICE_FIELDS):
+                skipped += 1
+                continue
             source_date = (row.get('Quantity as-of Date') or '').strip()
-            if source_date and adjustment_date(source_date) != when:
+            if count['target_qty'] and source_date and adjustment_date(source_date) != when:
                 raise SyncError(f'CSV row {line}: as-of date differs from --date')
             counts.append(count)
     if not counts:
@@ -377,11 +394,13 @@ def import_counts(client, counts, when, state_dir, report, apply=False):
     return 1 if errors or preflight_failed else 0
 
 
-def run_stock_import(path, when, apply=False, sku_column='SKU', quantity_column='Quantity on Hand'):
+def run_stock_import(path, when, apply=False, sku_column='SKU', quantity_column='Quantity on Hand', update='quantity'):
     logging.basicConfig(level=logging.INFO, format='%(asctime)s %(levelname)s %(message)s')
     try:
         when = adjustment_date(when)
-        counts, skipped = read_counts(path, when, sku_column, quantity_column)
+        selected = update_fields(update)
+        LOG.info('Selected CSV updates: %s', ','.join(selected))
+        counts, skipped = read_counts(path, when, sku_column, quantity_column, update=selected)
         LOG.info('Read %d inventory rows; skipped %d non-stock/service or empty rows; adjustment date %s', len(counts), skipped, when)
         directory = APP_DIR / 'logs/stock-import'
         directory.mkdir(parents=True, exist_ok=True, mode=0o700)
