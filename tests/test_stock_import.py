@@ -329,6 +329,45 @@ class PriceImportTests(unittest.TestCase):
                 payload = self.client.update.call_args.args[0]
                 self.assertEqual(payload, {'Id': '1', 'SyncToken': '4', 'sparse': True, **expected})
 
+    def test_qbo_seven_decimal_rounding_is_reported_and_idempotent(self):
+        self.counts[0].update(target_qty='', target_cost='1.00716666')
+        updated = item()
+        updated['PurchaseCost'] = 1.0071667
+        self.client.update.return_value = updated
+        code, rows = self.run_import(True)
+        self.assertEqual(code, 0)
+        self.assertEqual(rows[0]['target_cost'], '1.00716666')
+        self.assertEqual(rows[0]['effective_cost'], '1.0071667')
+        self.assertEqual(self.client.update.call_args.args[0]['PurchaseCost'], 1.0071667)
+        self.client.inventory.return_value = [updated]
+        self.assertEqual(self.run_import()[1][0]['result'], 'already_applied')
+        self.client.update.assert_called_once()
+
+    def test_old_unrounded_pending_payload_keeps_original_id_on_resume(self):
+        self.counts[0].update(target_qty='', target_cost='1.00716666')
+        self.client.update.side_effect = app.SyncError('timeout')
+        self.assertEqual(self.run_import(True)[0], 1)
+        ledger, = self.path.glob('prices-*.json')
+        state = json.loads(ledger.read_text())
+        state['operations']['BB-1']['payload']['PurchaseCost'] = 1.00716666
+        ledger.write_text(json.dumps(state))
+        saved = copy.deepcopy(state['operations']['BB-1'])
+        updated = item()
+        updated['PurchaseCost'] = 1.0071667
+        self.client.inventory.return_value = [updated]
+        self.client.update.side_effect = None
+        self.client.update.return_value = updated
+        self.assertEqual(self.run_import(True)[0], 0)
+        self.assertEqual(self.client.update.call_args.args, (saved['payload'], saved['request_id']))
+
+    def test_matching_rounded_cost_needs_no_update(self):
+        self.counts[0].update(target_qty='', target_cost='1.00716666')
+        current = item()
+        current['PurchaseCost'] = 1.0071667
+        self.client.inventory.return_value = [current]
+        self.assertEqual(self.run_import()[1][0]['result'], 'unchanged')
+        self.client.update.assert_not_called()
+
     def test_price_preview_shows_old_and_new_values_without_writes(self):
         self.counts[0].update(target_qty='5', target_price='35', target_cost='9.9029')
         code, rows = self.run_import()

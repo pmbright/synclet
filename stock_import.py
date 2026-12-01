@@ -2,7 +2,7 @@
 import copy
 import csv
 from datetime import date, datetime
-from decimal import Decimal, InvalidOperation
+from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
 import fcntl
 import hashlib
 import json
@@ -65,6 +65,11 @@ def money(value, label):
     if result < 0 or result > Decimal('99999999999'):
         raise SyncError(f'{label}: expected an amount between 0 and 99999999999')
     return result
+
+
+def qbo_money(value, label):
+    """QBO product costs and sales rates are stored to seven decimal places."""
+    return money(value, label).quantize(Decimal('0.0000001'), rounding=ROUND_HALF_UP)
 
 
 def included_tax(value, label):
@@ -196,7 +201,8 @@ def build_plan(counts, items, when):
                         # QBO omits optional monetary fields when their value is zero.
                         old = money(item.get(field, 0), f'QuickBooks {field}')
                         row['old_' + target_key[7:]] = str(old)
-                        new = money(row[target_key], f'CSV {column}')
+                        new = qbo_money(row[target_key], f'CSV {column}')
+                        row['effective_' + target_key[7:]] = str(new)
                         if tax_field in row and row[tax_field] != item.get(tax_field, False):
                             raise SyncError(f'{column}: CSV includes-tax flag differs from QBO; review before importing')
                         if new != old:
@@ -277,7 +283,7 @@ def price_operation(client, row, batch_id, state, path):
     if operation and operation['status'] == 'applied':
         return 'already_applied'
     requested = [(target, field, tax_field) for target, field, _, tax_field, _ in PRICE_FIELDS if target in row]
-    if not operation and all(Decimal(row[target]) == Decimal(row['old_' + target[7:]]) for target, _, _ in requested):
+    if not operation and all(qbo_money(row[target], target) == money(row['old_' + target[7:]], target) for target, _, _ in requested):
         operations[row['sku']] = {'status': 'applied', 'unchanged': True}
         save_state(path, state)
         return 'unchanged'
@@ -292,7 +298,7 @@ def price_operation(client, row, batch_id, state, path):
         # Sparse price updates never send QtyOnHand or InvStartDate. Repricing an
         # already imported stocktake must not reset quantities after later sales.
         payload = {'Id': item['Id'], 'SyncToken': item['SyncToken'], 'sparse': True}
-        payload.update({field: float(money(row[target], field)) for target, field, _ in requested})
+        payload.update({field: float(qbo_money(row[target], field)) for target, field, _ in requested})
         operation = {'status': 'pending', 'sku': row['sku'], 'payload': payload,
                      'request_id': 'priceimp-' + hashlib.sha256((batch_id + '\0' + row['sku']).encode()).hexdigest()[:40]}
         operations[row['sku']] = operation
@@ -302,7 +308,7 @@ def price_operation(client, row, batch_id, state, path):
         raise SyncError('Pending price request refers to a different item; manual review required')
     result = client.update(payload, operation['request_id'])
     if str(result.get('Id')) != row['item_id'] or any(
-            money(result.get(field, 0), f'Returned {field}') != Decimal(row[target])
+            money(result.get(field, 0), f'Returned {field}') != qbo_money(row[target], field)
             for target, field, _ in requested):
         raise SyncError('Returned item/prices differ; review the request before retrying')
     operation['status'] = 'applied'
@@ -336,7 +342,7 @@ def import_counts(client, counts, when, state_dir, report, apply=False):
     if preflight_failed:
         LOG.error('CSV preflight failed; no QuickBooks writes will be made')
     fields = ['row', 'sku', 'item_id', 'old_qty', 'target_qty', 'difference',
-              'old_price', 'target_price', 'old_cost', 'target_cost',
+              'old_price', 'target_price', 'effective_price', 'old_cost', 'target_cost', 'effective_cost',
               'quantity_result', 'price_result', 'result', 'detail']
     writer = csv.DictWriter(report, fieldnames=fields, extrasaction='ignore')
     writer.writeheader()
@@ -366,7 +372,7 @@ def import_counts(client, counts, when, state_dir, report, apply=False):
                             row[key] = 'unchanged' if Decimal(row['target_qty']) == Decimal(row['old_qty']) else 'would_update'
                         else:
                             row[key] = 'would_update' if any(
-                                Decimal(row[target]) != Decimal(row['old_' + target[7:]])
+                                qbo_money(row[target], target) != money(row['old_' + target[7:]], target)
                                 for target, *_ in PRICE_FIELDS if target in row) else 'unchanged'
                     elif key == 'quantity_result':
                         row[key] = execute(client, row, when, identifier, ledger, path)
