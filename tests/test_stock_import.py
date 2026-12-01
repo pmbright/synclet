@@ -379,6 +379,41 @@ class PriceImportTests(unittest.TestCase):
         ledger, = self.path.glob('prices-*.json')
         self.assertEqual(json.loads(ledger.read_text())['operations']['BB-1']['status'], 'pending')
 
+    def test_changed_price_targets_start_new_price_batch_without_resetting_stock(self):
+        self.assertEqual(self.run_import(True)[0], 0)
+        self.counts[0]['target_price'] = '35'
+        self.client.item.return_value = item(qty=8)
+        self.client.inventory.return_value = [item(qty=8)]
+        priced = item(qty=8)
+        priced['UnitPrice'] = 35
+        self.client.update.return_value = priced
+        self.assertEqual(self.run_import(True)[0], 0)
+        self.counts[0]['target_price'] = '36'
+        self.client.inventory.return_value = [priced]
+        self.client.item.return_value = priced
+        repriced = copy.deepcopy(priced)
+        repriced['UnitPrice'] = 36
+        self.client.update.return_value = repriced
+        code, rows = self.run_import(True)
+        self.assertEqual(code, 0)
+        self.assertEqual(rows[0]['quantity_result'], 'already_applied')
+        self.assertNotIn('QtyOnHand', self.client.update.call_args.args[0])
+        self.assertEqual(len(list(self.path.glob('prices-*.json'))), 2)
+
+    def test_omitted_qbo_zero_price_and_equivalent_decimal_targets(self):
+        zero = item()
+        zero.pop('UnitPrice')
+        self.client.inventory.return_value = [zero]
+        self.counts[0].update(target_qty='', target_price='0.00')
+        self.assertEqual(self.run_import(True)[0], 0)
+        ledger, = self.path.glob('prices-*.json')
+        self.counts[0]['target_price'] = '0'
+        code, rows = self.run_import(True)
+        self.assertEqual(code, 0)
+        self.assertEqual(rows[0]['price_result'], 'already_applied')
+        self.assertEqual(list(self.path.glob('prices-*.json')), [ledger])
+        self.client.update.assert_not_called()
+
 
 if __name__ == '__main__':
     unittest.main()
