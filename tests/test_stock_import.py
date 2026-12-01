@@ -368,6 +368,21 @@ class PriceImportTests(unittest.TestCase):
         self.assertEqual(self.run_import()[1][0]['result'], 'unchanged')
         self.client.update.assert_not_called()
 
+    def test_cost_only_log_line_is_clear_about_unselected_fields(self):
+        self.counts[0].update(target_qty='', target_cost='71.03')
+        current = item()
+        current['PurchaseCost'] = 69.3
+        updated = copy.deepcopy(current)
+        updated['PurchaseCost'] = 71.03
+        self.client.inventory.return_value = [current]
+        self.client.item.return_value = current
+        self.client.update.return_value = updated
+        with self.assertLogs('stock-import', level='INFO') as capture:
+            self.assertEqual(self.run_import(True)[0], 0)
+        line = next(value for value in capture.output if "SKU 'BB-1'" in value)
+        self.assertIn('quantity: not selected; price: not selected; cost: 69.30 -> 71.03 (updated)', line)
+        self.assertEqual(line.count('updated'), 1)
+
     def test_price_preview_shows_old_and_new_values_without_writes(self):
         self.counts[0].update(target_qty='5', target_price='35', target_cost='9.9029')
         code, rows = self.run_import()

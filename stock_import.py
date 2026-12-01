@@ -316,6 +316,35 @@ def price_operation(client, row, batch_id, state, path):
     return 'updated'
 
 
+def import_log_details(row):
+    """Show each requested field once, with no ambiguous empty arrows."""
+    parts = []
+    for label, target, old, status in (
+            ('quantity', 'target_qty', 'old_qty', 'quantity_result'),
+            ('price', 'effective_price', 'old_price', 'price_result'),
+            ('cost', 'effective_cost', 'old_cost', 'price_result')):
+        if row.get(target, '') == '':
+            parts.append(f'{label}: not selected')
+            continue
+        before, after = row.get(old, '?'), row[target]
+        outcome = row[status]
+        if outcome == 'not_requested':
+            outcome = 'not applied'
+        if label != 'quantity':
+            def amount(value):
+                if value == '?':
+                    return value
+                decimal = Decimal(value).normalize()
+                return f'{decimal:.{max(2, -decimal.as_tuple().exponent)}f}'
+            before, after = amount(before), amount(after)
+            if before == after and outcome == 'updated':
+                outcome = 'unchanged'
+        parts.append(f'{label}: {before} -> {after} ({outcome})')
+    if row.get('detail'):
+        parts.append('detail: ' + row['detail'])
+    return '; '.join(parts)
+
+
 def import_counts(client, counts, when, state_dir, report, apply=False):
     """Keep the original quantity ledger identity and separate price retry state."""
     plan = build_plan(counts, client.inventory(), when)
@@ -375,8 +404,10 @@ def import_counts(client, counts, when, state_dir, report, apply=False):
                                 qbo_money(row[target], target) != money(row['old_' + target[7:]], target)
                                 for target, *_ in PRICE_FIELDS if target in row) else 'unchanged'
                     elif key == 'quantity_result':
+                        row[key] = 'error'
                         row[key] = execute(client, row, when, identifier, ledger, path)
                     else:
+                        row[key] = 'error'
                         row[key] = execute(client, row, identifier, ledger, path)
                 statuses = [row['quantity_result'], row['price_result']]
                 row['result'] = next((status for status in ('pending_request', 'updated', 'would_update', 'unchanged') if status in statuses), 'already_applied')
@@ -388,10 +419,7 @@ def import_counts(client, counts, when, state_dir, report, apply=False):
                 row.update(result='error', detail=str(error))
         changed += 'updated' in (row['quantity_result'], row['price_result'])
         if row['result'] not in ('unchanged', 'already_applied'):
-            LOG.info('SKU %r: %s; quantity %s -> %s (%s); price %s -> %s; cost %s -> %s (%s)%s',
-                     row['sku'], row['result'], row['old_qty'], row['target_qty'], row['quantity_result'],
-                     row.get('old_price', ''), row.get('target_price', ''), row.get('old_cost', ''),
-                     row.get('target_cost', ''), row['price_result'], '; ' + row['detail'] if row['detail'] else '')
+            LOG.info('SKU %r: %s', row['sku'], import_log_details(row))
         writer.writerow(row)
         report.flush()
     proposed = sum(row['result'] == 'would_update' for row in plan)

@@ -1,5 +1,6 @@
-"""Pull QuickBooks quantities into Magento legacy inventory (MSI disabled)."""
+"""Keep Magento quantities, base sales prices and costs aligned with QuickBooks."""
 import csv
+from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
 import fcntl
 import logging
 import math
@@ -35,6 +36,19 @@ def number(value, label):
     if not math.isfinite(result):
         raise SyncError(f"Non-finite {label}")
     return result
+
+
+def catalog_money(value, label):
+    """Match Magento's decimal(20,6) product price/cost storage precision."""
+    try:
+        if isinstance(value, bool):
+            raise InvalidOperation
+        result = Decimal(str(value))
+        if not result.is_finite() or result < 0 or result > Decimal('99999999999'):
+            raise InvalidOperation
+        return result.quantize(Decimal('0.000001'), rounding=ROUND_HALF_UP)
+    except (InvalidOperation, ValueError, TypeError):
+        raise SyncError(f'Invalid {label}') from None
 
 
 class Http:
@@ -132,7 +146,25 @@ class Magento:
         stock = self.get("/stockItems/" + quote(sku, safe=""))
         if not isinstance(stock, dict) or not stock.get("item_id"):
             raise SyncError("Magento returned no stock item ID")
+        attributes = {attribute['attribute_code']: attribute['value']
+                      for attribute in product.get('custom_attributes', [])}
+        stock.update(price=product['price'], cost=attributes.get('cost'),
+                     tax_class_id=attributes.get('tax_class_id'))
         return stock
+
+    def update_price(self, sku, price):
+        return self._update_money('/products/base-prices', sku, 'price', price)
+
+    def update_cost(self, sku, cost):
+        return self._update_money('/products/cost', sku, 'cost', cost)
+
+    def _update_money(self, path, sku, field, value):
+        result = self.http.request('POST', self.base + path, self.token,
+                                   {'prices': [{'sku': sku, 'store_id': 0, field: float(value)}]})
+        # These endpoints can return validation failures with HTTP 200.
+        if result != []:
+            raise SyncError(f'Magento did not confirm the {field} update')
+        return result
 
     def update(self, sku, item_id, qty, in_stock):
         return self.http.request("PUT", self.base + "/products/" + quote(sku, safe="")
@@ -161,65 +193,117 @@ def plan_items(items):
             raise SyncError(f"Multiple QuickBooks items map to Magento SKU {sku!r}; no writes performed")
         seen_skus.add(sku)
         qty = number(item.get("QtyOnHand"), f"quantity for item {item_id}")
-        candidates.append((item_id, sku, qty))
+        candidates.append({'item_id': item_id, 'sku': sku, 'qty': qty,
+                           'price': catalog_money(item.get('UnitPrice', 0), f'QBO sales price for {sku}'),
+                           'cost': catalog_money(item.get('PurchaseCost', 0), f'QBO purchase cost for {sku}'),
+                           'price_includes_tax': flag(item.get('SalesTaxIncluded', False)),
+                           'cost_includes_tax': flag(item.get('PurchaseTaxIncluded', False)),
+                           'qbo_price': item.get('UnitPrice', 0), 'qbo_cost': item.get('PurchaseCost', 0)})
     return candidates, missing
 
 
 def sync(qbo, magento, report, apply=False, skus=None):
-    # Fetch and validate the entire QuickBooks snapshot before any Magento write.
+    # Validate the entire QuickBooks snapshot before any Magento write.
     candidates, missing = plan_items(qbo.inventory())
     if skus:
         selected = set(skus)
-        found = {sku for _, sku, _ in candidates}
-        unknown = selected - found
+        unknown = selected - {item['sku'] for item in candidates}
         if unknown:
-            raise SyncError("Requested SKU(s) not found in active QuickBooks inventory: " + ", ".join(sorted(unknown)))
-        candidates = [item for item in candidates if item[1] in selected]
-    writer = csv.DictWriter(report, fieldnames=["item_id", "sku", "old_qty", "new_qty", "old_in_stock", "new_in_stock", "result"])
+            raise SyncError('Requested SKU(s) not found in active QuickBooks inventory: ' + ', '.join(sorted(unknown)))
+        candidates = [item for item in candidates if item['sku'] in selected]
+    fields = ['item_id', 'sku', 'old_qty', 'new_qty', 'old_in_stock', 'new_in_stock',
+              'qbo_price', 'old_price', 'new_price', 'qbo_cost', 'old_cost', 'new_cost',
+              'quantity_result', 'price_result', 'cost_result', 'result', 'detail']
+    writer = csv.DictWriter(report, fieldnames=fields)
     writer.writeheader()
     errors, changed = missing, 0
-    for item_id, sku, qty in candidates:
-        row = {"item_id": item_id, "sku": sku, "new_qty": qty}
+    totals = {'quantity': 0, 'price': 0, 'cost': 0}
+    for candidate in candidates:
+        item_id, sku, qty = candidate['item_id'], candidate['sku'], candidate['qty']
+        row = {'item_id': item_id, 'sku': sku, 'new_qty': qty,
+               'qbo_price': candidate['qbo_price'], 'new_price': candidate['price'],
+               'qbo_cost': candidate['qbo_cost'], 'new_cost': candidate['cost'],
+               'quantity_result': 'not_applied', 'price_result': 'not_applied',
+               'cost_result': 'not_applied', 'detail': ''}
         try:
             stock = magento.stock(sku)
             if stock is None:
-                row["result"] = "skipped_product_type"
-            elif not flag(stock["manage_stock"]):
-                row["result"] = "skipped_unmanaged"
+                row.update(result='skipped_product_type', quantity_result='skipped_product_type',
+                           price_result='skipped_product_type', cost_result='skipped_product_type')
             else:
-                previous = number(stock["qty"], f"Magento quantity for {sku}")
-                previous_in_stock = flag(stock["is_in_stock"])
-                minimum = number(stock["min_qty"], f"Magento threshold for {sku}")
-                backorders = number(stock["backorders"], "backorders setting")
-                if backorders not in (0, 1, 2):
-                    raise SyncError("Unexpected Magento backorders setting")
-                in_stock = backorders != 0 or qty > minimum
-                row.update(old_qty=previous, old_in_stock=previous_in_stock, new_in_stock=in_stock)
-                if previous == qty and previous_in_stock == in_stock:
-                    row["result"] = "unchanged"
-                elif apply:
-                    magento.update(sku, stock["item_id"], qty, in_stock)
-                    row["result"] = "updated"
-                    changed += 1
+                managed = flag(stock['manage_stock'])
+                row['old_price'] = catalog_money(stock['price'], f'Magento price for {sku}')
+                cost = stock.get('cost')
+                row['old_cost'] = catalog_money(0 if cost in (None, '') else cost, f'Magento cost for {sku}')
+                if managed:
+                    previous = number(stock['qty'], f'Magento quantity for {sku}')
+                    previous_in_stock = flag(stock['is_in_stock'])
+                    minimum = number(stock['min_qty'], f'Magento threshold for {sku}')
+                    backorders = number(stock['backorders'], 'backorders setting')
+                    if backorders not in (0, 1, 2):
+                        raise SyncError('Unexpected Magento backorders setting')
+                    in_stock = backorders != 0 or qty > minimum
+                    row.update(old_qty=previous, old_in_stock=previous_in_stock, new_in_stock=in_stock)
+                    row['quantity_result'] = 'would_update' if previous != qty or previous_in_stock != in_stock else 'unchanged'
                 else:
-                    row["result"] = "would_update"
-                    changed += 1
+                    row['quantity_result'] = 'skipped_unmanaged'
+                # BBwear stores catalog prices including tax and product costs
+                # excluding tax. A no-tax Magento product has no price-basis ambiguity.
+                for field, expected_tax in [('price', True), ('cost', False)]:
+                    basis_matches = candidate[field + '_includes_tax'] == expected_tax
+                    untaxed_price = field == 'price' and str(stock.get('tax_class_id')) == '0'
+                    if candidate[field] and not basis_matches and not untaxed_price:
+                        row[field + '_result'] = 'error'
+                        row['detail'] += f'{field}: QBO tax basis differs from Magento; review before syncing. '
+                    else:
+                        row[field + '_result'] = 'would_update' if row['old_' + field] != row['new_' + field] else 'unchanged'
+                if apply:
+                    for field in ('quantity', 'price', 'cost'):
+                        if row[field + '_result'] != 'would_update':
+                            continue
+                        row[field + '_result'] = 'error'
+                        if field == 'quantity':
+                            magento.update(sku, stock['item_id'], qty, row['new_in_stock'])
+                        elif field == 'price':
+                            magento.update_price(sku, row['new_price'])
+                        else:
+                            magento.update_cost(sku, row['new_cost'])
+                        row[field + '_result'] = 'updated'
+                outcomes = [row[field + '_result'] for field in totals]
+                row['result'] = next((status for status in ('error', 'updated', 'would_update') if status in outcomes),
+                                     'unchanged' if managed else 'skipped_unmanaged')
         except (SyncError, KeyError, ValueError, TypeError) as exc:
-            errors += 1
-            row["result"] = "error"
-            LOG.error("SKU %r failed (%s)", sku, type(exc).__name__)
-            if isinstance(exc, ApiError):
-                LOG.error("HTTP %s", exc.status)
-                if exc.status in (401, 403):
-                    writer.writerow(row)
-                    report.flush()
-                    raise SyncError("Magento authentication/permission failure; stopping") from None
+            row['result'] = 'error'
+            if apply:
+                for field in totals:
+                    if row[field + '_result'] == 'would_update':
+                        row[field + '_result'] = 'not_applied'
+            row['detail'] += f'{type(exc).__name__}: {str(exc) if isinstance(exc, SyncError) else "invalid product data"}'
+            LOG.error('SKU %r failed (%s)', sku, type(exc).__name__)
+            if isinstance(exc, ApiError) and exc.status in (401, 403):
+                writer.writerow(row)
+                report.flush()
+                raise SyncError('Magento authentication/permission failure; stopping') from None
+        errors += row['result'] == 'error'
+        wrote_or_proposed = False
+        for field in totals:
+            if row[field + '_result'] in ('updated', 'would_update'):
+                totals[field] += 1
+                wrote_or_proposed = True
+        changed += wrote_or_proposed
         writer.writerow(row)
         report.flush()
-        if row["result"] not in ("unchanged", "skipped_product_type", "skipped_unmanaged"):
-            LOG.info("SKU %r: %s (%s -> %s)", sku, row["result"], row.get("old_qty", "?"), qty)
-    LOG.info("%s: %d candidates, %d changes, %d errors/unmapped items",
-             "APPLY" if apply else "DRY RUN", len(candidates), changed, errors)
+        if row['result'] not in ('unchanged', 'skipped_product_type', 'skipped_unmanaged'):
+            details = []
+            for field in totals:
+                old = row.get('old_qty' if field == 'quantity' else 'old_' + field, '?')
+                new = row['new_qty' if field == 'quantity' else 'new_' + field]
+                outcome = row[field + '_result']
+                details.append(f'{field}: {old} -> {new} ({outcome})' if outcome not in ('skipped_unmanaged', 'not_applied') else f'{field}: {outcome}')
+            LOG.info('SKU %r: %s%s', sku, '; '.join(details), '; ' + row['detail'] if row['detail'] else '')
+    LOG.info('%s: %d candidates, %d products changed; quantity %d, price %d, cost %d; %d errors/unmapped items',
+             'APPLY' if apply else 'DRY RUN', len(candidates), changed,
+             totals['quantity'], totals['price'], totals['cost'], errors)
     return 1 if errors else 0
 
 

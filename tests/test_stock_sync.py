@@ -1,3 +1,4 @@
+import csv
 import io
 import os
 from pathlib import Path
@@ -9,7 +10,8 @@ import stock_sync as app
 
 
 def item(item_id="1", sku="BB-1", qty=3):
-    return {"Id": item_id, "Sku": sku, "QtyOnHand": qty, "Type": "Inventory", "Active": True}
+    return {"Id": item_id, "Sku": sku, "QtyOnHand": qty, "Type": "Inventory", "Active": True,
+            "UnitPrice": 30.5, "PurchaseCost": 12.25, "SalesTaxIncluded": True}
 
 
 class SyncTests(unittest.TestCase):
@@ -20,6 +22,7 @@ class SyncTests(unittest.TestCase):
         self.magento.stock.return_value = {
             "item_id": 10, "manage_stock": True, "qty": 5,
             "min_qty": 0, "backorders": 0, "is_in_stock": True,
+            "price": 30.5, "cost": "12.250000", "tax_class_id": "2",
         }
         self.report = io.StringIO()
 
@@ -34,7 +37,9 @@ class SyncTests(unittest.TestCase):
     def test_bbwear_name_and_sku_match_without_a_mapping(self):
         record = item(sku='BB-101-S')
         record['Name'] = 'BB-101-S'
-        self.assertEqual(app.plan_items([record]), ([('1', 'BB-101-S', 3)], 0))
+        candidates, missing = app.plan_items([record])
+        self.assertEqual(missing, 0)
+        self.assertEqual((candidates[0]['item_id'], candidates[0]['sku'], candidates[0]['qty']), ('1', 'BB-101-S', 3))
 
     def test_zero_stock_written_out_of_stock(self):
         self.qbo.inventory.return_value = [item(qty=0)]
@@ -104,11 +109,81 @@ class SyncTests(unittest.TestCase):
         self.magento.update.assert_called_once_with("BB-2", 10, 3, True)
 
     def test_unmanaged_and_parent_products_are_skipped(self):
-        for stock in [None, {"manage_stock": False}]:
+        for stock in [None, {"manage_stock": False, "price": 30.5, "cost": 12.25}]:
             with self.subTest(stock=stock):
                 self.magento.stock.return_value = stock
                 self.assertEqual(self.run_sync(True), 0)
         self.magento.update.assert_not_called()
+
+    def test_prices_and_costs_are_previewed_and_written_without_stock_changes(self):
+        self.magento.stock.return_value.update(qty=3, price=29, cost=10)
+        self.assertEqual(self.run_sync(), 0)
+        self.magento.update_price.assert_not_called()
+        self.magento.update_cost.assert_not_called()
+        row = next(csv.DictReader(io.StringIO(self.report.getvalue())))
+        self.assertEqual(row['quantity_result'], 'unchanged')
+        self.assertEqual(row['price_result'], 'would_update')
+        self.assertEqual(row['cost_result'], 'would_update')
+        self.report = io.StringIO()
+        self.assertEqual(self.run_sync(True), 0)
+        self.magento.update.assert_not_called()
+        self.magento.update_price.assert_called_once_with('BB-1', app.Decimal('30.500000'))
+        self.magento.update_cost.assert_called_once_with('BB-1', app.Decimal('12.250000'))
+
+    def test_unmanaged_stock_still_receives_price_and_cost_updates(self):
+        self.magento.stock.return_value.update(manage_stock=False, price=29, cost=10)
+        self.assertEqual(self.run_sync(True), 0)
+        self.magento.update.assert_not_called()
+        self.magento.update_price.assert_called_once()
+        self.magento.update_cost.assert_called_once()
+
+    def test_invalid_qbo_price_prevents_all_writes(self):
+        invalid = item('2', 'BB-2')
+        invalid['UnitPrice'] = 'NaN'
+        self.qbo.inventory.return_value = [item(), invalid]
+        with self.assertRaises(app.SyncError): self.run_sync(True)
+        self.magento.stock.assert_not_called()
+
+    def test_tax_basis_mismatch_keeps_price_but_still_syncs_stock_and_cost(self):
+        record = item()
+        record['SalesTaxIncluded'] = False
+        self.qbo.inventory.return_value = [record]
+        self.magento.stock.return_value.update(cost=10)
+        self.assertEqual(self.run_sync(True), 1)
+        self.magento.update_price.assert_not_called()
+        self.magento.update.assert_called_once()
+        self.magento.update_cost.assert_called_once()
+        row = next(csv.DictReader(io.StringIO(self.report.getvalue())))
+        self.assertEqual(row['price_result'], 'error')
+        self.assertEqual(row['quantity_result'], 'updated')
+        self.assertIn('tax basis', row['detail'])
+
+    def test_tax_exempt_product_does_not_need_sales_tax_conversion(self):
+        record = item()
+        record['SalesTaxIncluded'] = False
+        self.qbo.inventory.return_value = [record]
+        self.magento.stock.return_value.update(tax_class_id='0', price=29)
+        self.assertEqual(self.run_sync(True), 0)
+        self.magento.update_price.assert_called_once()
+
+    def test_rounding_to_magento_six_decimals_is_idempotent(self):
+        record = item()
+        record['PurchaseCost'] = 1.0071667
+        self.qbo.inventory.return_value = [record]
+        self.magento.stock.return_value.update(qty=3, cost='1.007167')
+        self.assertEqual(self.run_sync(True), 0)
+        self.magento.update_cost.assert_not_called()
+
+    def test_api_failure_records_partial_stock_success_and_stops_remaining_fields(self):
+        self.magento.stock.return_value.update(price=29, cost=10)
+        self.magento.update_price.side_effect = app.ApiError(400)
+        self.assertEqual(self.run_sync(True), 1)
+        self.magento.update.assert_called_once()
+        self.magento.update_cost.assert_not_called()
+        row = next(csv.DictReader(io.StringIO(self.report.getvalue())))
+        self.assertEqual(row['quantity_result'], 'updated')
+        self.assertEqual(row['price_result'], 'error')
+        self.assertEqual(row['cost_result'], 'not_applied')
 
     def test_auth_failure_stops_remaining_updates(self):
         self.qbo.inventory.return_value = [item(), item("2", "BB-2")]
@@ -148,7 +223,7 @@ class ClientTests(unittest.TestCase):
         http = Mock()
         with patch.dict(os.environ, {'MAGENTO_ACCESS_TOKEN': 'test-token'}):
             client = app.Magento({'rest_url': 'https://shop.example.invalid/rest/all/V1'}, http)
-        http.request.side_effect = [{'type_id': 'simple'}, {'item_id': 4}]
+        http.request.side_effect = [{'type_id': 'simple', 'price': 30.5}, {'item_id': 4}]
         client.stock('SUIT /L')
         self.assertTrue(http.request.call_args.args[1].endswith('/stockItems/SUIT%20%2FL'))
         http.request.side_effect = None
@@ -156,6 +231,29 @@ class ClientTests(unittest.TestCase):
         self.assertEqual(http.request.call_args.args, (
             'PUT', 'https://shop.example.invalid/rest/all/V1/products/SUIT%20%2FL/stockItems/4',
             'test-token', {'stockItem': {'qty': 0, 'is_in_stock': False}}))
+
+    def test_dedicated_price_endpoints_send_only_the_selected_attribute(self):
+        http = Mock()
+        with patch.dict(os.environ, {'MAGENTO_ACCESS_TOKEN': 'test-token'}):
+            client = app.Magento({'rest_url': 'https://shop.example.invalid/rest/all/V1'}, http)
+        http.request.return_value = []
+        client.update_price('SUIT /L', app.Decimal('29.99'))
+        self.assertEqual(http.request.call_args.args, (
+            'POST', 'https://shop.example.invalid/rest/all/V1/products/base-prices', 'test-token',
+            {'prices': [{'sku': 'SUIT /L', 'store_id': 0, 'price': 29.99}]}))
+        client.update_cost('SUIT /L', app.Decimal('9.9029'))
+        self.assertEqual(http.request.call_args.args, (
+            'POST', 'https://shop.example.invalid/rest/all/V1/products/cost', 'test-token',
+            {'prices': [{'sku': 'SUIT /L', 'store_id': 0, 'cost': 9.9029}]}))
+
+    def test_http_200_with_price_rejection_is_a_failure(self):
+        http = Mock()
+        with patch.dict(os.environ, {'MAGENTO_ACCESS_TOKEN': 'test-token'}):
+            client = app.Magento({'rest_url': 'https://shop.example.invalid/rest/all/V1'}, http)
+        for response in ([{'sku': 'BB-1', 'message': 'Invalid cost'}], {}, None):
+            with self.subTest(response=response):
+                http.request.return_value = response
+                with self.assertRaises(app.SyncError): client.update_cost('BB-1', 5)
 
     def test_missing_magento_credentials_never_refreshes_quickbooks(self):
         with patch.dict(os.environ, {'MAGENTO_ACCESS_TOKEN': ''}), patch('stock_sync.QuickBooks') as qbo:

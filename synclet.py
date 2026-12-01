@@ -136,7 +136,7 @@ def main(argv=None):
     commands = parser.add_subparsers(dest='command', required=True)
     commands.add_parser('sync', help='Run one scheduled invoice sync')
     stock = commands.add_parser('stock-sync', help='Preview QuickBooks stock updates (no writes by default)')
-    stock.add_argument('--apply', action='store_true', help='Write stock quantities to Magento')
+    stock.add_argument('--apply', action='store_true', help='Write stock quantities, base sales prices and costs to Magento')
     stock.add_argument('--sku', action='append', dest='skus', help='Limit to this SKU; may be repeated')
     importing = commands.add_parser('stock-import', help='Preview CSV stock quantities, purchase costs and sales prices for QBO inventory products')
     importing.add_argument('file', help='CSV file, such as a QuickBooks product export')
