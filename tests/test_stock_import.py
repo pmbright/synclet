@@ -193,11 +193,28 @@ class ImportTests(unittest.TestCase):
 
     def test_cli_uses_importer_without_starting_invoice_or_stock_sync(self):
         import synclet
-        with patch('stock_import.run_stock_import', return_value=0) as run, patch('synclet.Synclet') as invoice:
+        with patch('stock_import.run_stock_import', return_value=0) as run, patch('synclet.Synclet') as invoice, patch('stock_sync.run_stock_sync') as stock:
             self.assertEqual(synclet.main(['stock-import', 'counts.csv', '--date', '30/11/2026']), 0)
         run.assert_called_once_with('counts.csv', '30/11/2026', apply=False,
                                     sku_column='SKU', quantity_column='Quantity on Hand')
         invoice.assert_not_called()
+        stock.assert_not_called()
+
+    def test_live_import_syncs_magento_only_after_qbo_success(self):
+        import synclet
+        for import_result, stock_result in [(0, 0), (0, 1), (1, 0)]:
+            with self.subTest(import_result=import_result, stock_result=stock_result):
+                calls = Mock()
+                with patch('stock_import.run_stock_import', return_value=import_result) as importing, patch('stock_sync.run_stock_sync', return_value=stock_result) as stock:
+                    calls.attach_mock(importing, 'importing')
+                    calls.attach_mock(stock, 'stock')
+                    result = synclet.main(['stock-import', 'counts.csv', '--date', WHEN, '--apply'])
+                self.assertEqual(result, import_result or stock_result)
+                if import_result:
+                    stock.assert_not_called()
+                else:
+                    stock.assert_called_once_with(apply=True)
+                    self.assertEqual([c[0] for c in calls.mock_calls], ['importing', 'stock'])
 
     def test_item_endpoint_uses_request_id_and_preserves_historical_account_assignments(self):
         http, store = Mock(), Mock()

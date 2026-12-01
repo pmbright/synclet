@@ -3,6 +3,7 @@
 import argparse
 from datetime import datetime, timedelta
 import json
+import logging
 
 from config import EXPORT_ON_SYNC, QBO_CONFIG, QBO_DEBUG
 from database import Database
@@ -132,7 +133,7 @@ def main(argv=None):
     importing = commands.add_parser('stock-import', help='Preview importing CSV stock totals into existing QuickBooks products')
     importing.add_argument('file', help='CSV file, such as a QuickBooks product export')
     importing.add_argument('--date', required=True, help='Inventory adjustment date: YYYY-MM-DD or DD/MM/YYYY')
-    importing.add_argument('--apply', action='store_true', help='Write the CSV quantities to QuickBooks')
+    importing.add_argument('--apply', action='store_true', help='Write CSV quantities to QuickBooks, then sync QuickBooks stock to Magento')
     importing.add_argument('--sku-column', default='SKU', help='CSV SKU column heading')
     importing.add_argument('--quantity-column', default='Quantity on Hand', help='CSV quantity column heading')
     args = parser.parse_args(argv)
@@ -141,8 +142,20 @@ def main(argv=None):
         return run_stock_sync(apply=args.apply, skus=args.skus)
     if args.command == 'stock-import':
         from stock_import import run_stock_import
-        return run_stock_import(args.file, args.date, apply=args.apply,
-                                sku_column=args.sku_column, quantity_column=args.quantity_column)
+        result = run_stock_import(args.file, args.date, apply=args.apply,
+                                  sku_column=args.sku_column, quantity_column=args.quantity_column)
+        if result or not args.apply:
+            return result
+        from stock_sync import run_stock_sync
+        log = logging.getLogger('stock-import')
+        log.info('QuickBooks import completed; starting live stock sync to Magento')
+        result = run_stock_sync(apply=True)
+        if result:
+            log.error('QuickBooks import completed, but Magento stock sync reported errors; '
+                      'review its report and retry stock-sync --apply as needed')
+        else:
+            log.info('QuickBooks import and Magento stock sync completed successfully')
+        return result
     return 0 if Synclet().sync_orders() else 1
 
 

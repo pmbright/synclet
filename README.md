@@ -213,7 +213,9 @@ flock -n /tmp/synclet.lock /usr/bin/python synclet.py stock-import \
   /home/rocky/tmp/bbwear-products-20261122-james.csv --date 30/11/2026
 ```
 
-Add `--apply` to write after reviewing the CSV report. ISO dates such as
+Add `--apply` to write after reviewing the CSV report. After a successful live
+import, the command immediately runs a full QBO-to-Magento stock sync with writes
+enabled. Dry runs and failed imports do not start the Magento sync. ISO dates such as
 `--date 2026-11-30` are also accepted. To append progress and the final summary
 to the existing application log when applying:
 
@@ -264,9 +266,14 @@ adjustment, not a supplier bill or purchase receipt. References:
 [Inventory Adjustment limits](https://static.developer.intuit.com/output_html/qbo/docs/workflows/manage-inventory/inventory-adjustment.html),
 [request IDs](https://static.developer.intuit.com/output_html/qbo/docs/learn/learn-basic-field-definitions.html).
 
-Use the same external `/tmp/synclet.lock` as the hourly invoice/stock jobs. Importing
-does not directly call Magento; the normal stock-sync job will pick up the updated
-QuickBooks quantities. No import schedule is installed automatically.
+Use the same external `/tmp/synclet.lock` as the hourly invoice/stock jobs; it stays
+held across both the import and the follow-up Magento sync. Both stages write to
+the same redirected log and keep their own CSV reports. A Magento sync failure
+returns a nonzero exit code even though the QBO import succeeded; review the
+stock-sync report and retry `stock-sync --apply` as needed. Previously completed
+import rows remain protected by their JSON state. A successful rerun of the same
+import also runs the Magento sync using current QBO quantities. No import schedule
+is installed automatically.
 
 ## Offline tests
 
