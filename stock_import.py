@@ -1,4 +1,4 @@
-"""Import counted stock totals from CSV into existing QuickBooks inventory items."""
+"""Import stock counts, purchase costs and sales prices into QBO inventory items."""
 import copy
 import csv
 from datetime import date, datetime
@@ -16,6 +16,10 @@ from config import APP_DIR, QBO_CONFIG
 from stock_sync import ApiError, Http, QuickBooks, SyncError
 
 LOG = logging.getLogger('stock-import')
+PRICE_FIELDS = (
+    ('target_price', 'UnitPrice', 'Sales Price / Rate', 'SalesTaxIncluded', 'Price / Rate Includes Tax'),
+    ('target_cost', 'PurchaseCost', 'Purchase Cost', 'PurchaseTaxIncluded', 'Purchase Cost Includes Tax'),
+)
 
 
 def adjustment_date(value):
@@ -45,8 +49,24 @@ def quantity(value, label):
         raise SyncError(f'{label}: expected a finite quantity using a decimal point') from None
 
 
+def money(value, label):
+    result = quantity(value, label)
+    if result < 0 or result > Decimal('99999999999'):
+        raise SyncError(f'{label}: expected an amount between 0 and 99999999999')
+    return result
+
+
+def included_tax(value, label):
+    value = str(value).strip().lower()
+    if value in ('yes', 'true', '1'):
+        return True
+    if value in ('no', 'false', '0'):
+        return False
+    raise SyncError(f'{label}: expected Yes/No or True/False')
+
+
 def read_counts(path, when, sku_column='SKU', quantity_column='Quantity on Hand'):
-    """Ignore service/non-stock rows; a blank stock count must never mean zero."""
+    """Ignore service/non-stock rows; blank quantity/price cells never mean zero."""
     counts, seen, skipped = [], set(), 0
     with Path(path).open(encoding='utf-8-sig', newline='') as handle:
         reader = csv.DictReader(handle)
@@ -72,17 +92,26 @@ def read_counts(path, when, sku_column='SKU', quantity_column='Quantity on Hand'
             if sku in seen:
                 raise SyncError(f'CSV row {line}: duplicate SKU {sku!r}')
             seen.add(sku)
-            if not (row.get(quantity_column) or '').strip():
-                LOG.warning('CSV row %d, SKU %r has a blank stock count; left unchanged', line, sku)
-                skipped += 1
-                continue
-            qty = quantity(row.get(quantity_column), f'CSV row {line}, SKU {sku!r}')
+            count = {'row': line, 'sku': sku, 'target_qty': ''}
+            label = f'CSV row {line}, SKU {sku!r}'
+            for target, field, column, tax_field, tax_column in PRICE_FIELDS:
+                if (row.get(column) or '').strip():
+                    count[target] = str(money(row[column], f'{label}, {column}'))
+                    if (row.get(tax_column) or '').strip():
+                        count[tax_field] = included_tax(row[tax_column], f'{label}, {tax_column}')
+            if (row.get(quantity_column) or '').strip():
+                count['target_qty'] = str(quantity(row[quantity_column], label))
+            else:
+                LOG.warning('CSV row %d, SKU %r has a blank stock count; quantity left unchanged', line, sku)
+                if not any(target in count for target, *_ in PRICE_FIELDS):
+                    skipped += 1
+                    continue
             source_date = (row.get('Quantity as-of Date') or '').strip()
             if source_date and adjustment_date(source_date) != when:
                 raise SyncError(f'CSV row {line}: as-of date differs from --date')
-            counts.append({'row': line, 'sku': sku, 'target_qty': str(qty)})
+            counts.append(count)
     if not counts:
-        raise SyncError('CSV contains no stock quantities to import')
+        raise SyncError('CSV contains no inventory quantities, costs or prices to import')
     return counts, skipped
 
 
@@ -140,13 +169,23 @@ def build_plan(counts, items, when):
         else:
             item = matches[0]
             try:
-                validate_item(item, row['sku'], when)
+                validate_item(item, row['sku'], when if row['target_qty'] else None)
                 current = quantity(item.get('QtyOnHand'), 'QuickBooks quantity')
-                target = quantity(row['target_qty'], 'CSV quantity')
+                target = quantity(row['target_qty'], 'CSV quantity') if row['target_qty'] else current
                 row.update(item_id=str(item['Id']), old_qty=str(current), difference=str(target-current),
                            result='unchanged' if target == current else 'would_update')
+                for target_key, field, column, tax_field, _ in PRICE_FIELDS:
+                    if target_key in row:
+                        # QBO omits optional monetary fields when their value is zero.
+                        old = money(item.get(field, 0), f'QuickBooks {field}')
+                        row['old_' + target_key[7:]] = str(old)
+                        new = money(row[target_key], f'CSV {column}')
+                        if tax_field in row and row[tax_field] != item.get(tax_field, False):
+                            raise SyncError(f'{column}: CSV includes-tax flag differs from QBO; review before importing')
+                        if new != old:
+                            row['result'] = 'would_update'
             except (SyncError, KeyError) as error:
-                row['detail'] = str(error)
+                row.update(result='error', detail=str(error))
         plan.append(row)
     return plan
 
@@ -160,7 +199,7 @@ def validate_item(item, sku, when):
         raise SyncError('Item ID or SyncToken missing')
     if not item.get('InvStartDate'):
         raise SyncError('Inventory start date missing')
-    if date.fromisoformat(when) < date.fromisoformat(item['InvStartDate']):
+    if when is not None and date.fromisoformat(when) < date.fromisoformat(item['InvStartDate']):
         raise SyncError('Adjustment date precedes the inventory start date')
 
 
@@ -186,73 +225,154 @@ def save_state(path, state):
             Path(name).unlink()
 
 
+def quantity_operation(client, row, when, batch_id, state, path):
+    operations = state['operations']
+    operation = operations.get(row['sku'])
+    if operation and operation['status'] == 'applied':
+        return 'already_applied'
+    if not operation and Decimal(row['target_qty']) == Decimal(row['old_qty']):
+        operations[row['sku']] = {'status': 'applied', 'unchanged': True}
+        save_state(path, state)
+        return 'unchanged'
+    if not operation:
+        item = client.item(row['item_id'])
+        validate_item(item, row['sku'], when)
+        if quantity(item.get('QtyOnHand'), 'Current quantity') != Decimal(row['old_qty']):
+            raise SyncError('Quantity changed during preflight; rerun to review a fresh snapshot')
+        request_id = 'stkimp-' + hashlib.sha256((batch_id + '\0' + row['sku']).encode()).hexdigest()[:40]
+        operation = {'request_id': request_id, 'payload': update_payload(item, row['target_qty'], when),
+                     'status': 'pending'}
+        operations[row['sku']] = operation
+        save_state(path, state)
+    if str(operation['payload'].get('Id')) != row['item_id'] or operation['payload'].get('Sku') != row['sku']:
+        raise SyncError('Pending request refers to a different item; manual review required')
+    result = client.update(operation['payload'], operation['request_id'])
+    if str(result.get('Id')) != row['item_id'] or quantity(result.get('QtyOnHand'), 'Returned quantity') != Decimal(row['target_qty']):
+        raise SyncError('Returned item/quantity differs; review the request before retrying')
+    operation['status'] = 'applied'
+    save_state(path, state)
+    return 'updated'
+
+
+def price_operation(client, row, batch_id, state, path):
+    operations = state['operations']
+    operation = operations.get(row['sku'])
+    if operation and operation['status'] == 'applied':
+        return 'already_applied'
+    requested = [(target, field, tax_field) for target, field, _, tax_field, _ in PRICE_FIELDS if target in row]
+    if not operation and all(Decimal(row[target]) == Decimal(row['old_' + target[7:]]) for target, _, _ in requested):
+        operations[row['sku']] = {'status': 'applied', 'unchanged': True}
+        save_state(path, state)
+        return 'unchanged'
+    if not operation:
+        item = client.item(row['item_id'])
+        validate_item(item, row['sku'], None)
+        for target, field, tax_field in requested:
+            if money(item.get(field, 0), field) != Decimal(row['old_' + target[7:]]):
+                raise SyncError(f'{field} changed during preflight; rerun to review a fresh snapshot')
+            if tax_field in row and row[tax_field] != item.get(tax_field, False):
+                raise SyncError(f'{field}: includes-tax flag changed during preflight')
+        # Sparse price updates never send QtyOnHand or InvStartDate. Repricing an
+        # already imported stocktake must not reset quantities after later sales.
+        payload = {'Id': item['Id'], 'SyncToken': item['SyncToken'], 'sparse': True}
+        payload.update({field: float(money(row[target], field)) for target, field, _ in requested})
+        operation = {'status': 'pending', 'sku': row['sku'], 'payload': payload,
+                     'request_id': 'priceimp-' + hashlib.sha256((batch_id + '\0' + row['sku']).encode()).hexdigest()[:40]}
+        operations[row['sku']] = operation
+        save_state(path, state)
+    payload = operation['payload']
+    if str(payload.get('Id')) != row['item_id'] or operation.get('sku') != row['sku']:
+        raise SyncError('Pending price request refers to a different item; manual review required')
+    result = client.update(payload, operation['request_id'])
+    if str(result.get('Id')) != row['item_id'] or any(
+            money(result.get(field, 0), f'Returned {field}') != Decimal(row[target])
+            for target, field, _ in requested):
+        raise SyncError('Returned item/prices differ; review the request before retrying')
+    operation['status'] = 'applied'
+    save_state(path, state)
+    return 'updated'
+
+
 def import_counts(client, counts, when, state_dir, report, apply=False):
-    """Preflight the complete file before writes; persist each immutable request."""
+    """Keep the original quantity ledger identity and separate price retry state."""
     plan = build_plan(counts, client.inventory(), when)
     identity = {'realm': client.realm, 'date': when,
-                'counts': sorted((r['sku'], str(Decimal(r['target_qty']).normalize())) for r in counts)}
+                'counts': sorted((r['sku'], str(Decimal(r['target_qty']).normalize()))
+                                 for r in counts if r['target_qty'])}
     batch_id = hashlib.sha256(json.dumps(identity, sort_keys=True).encode()).hexdigest()
     state_path = Path(state_dir) / (batch_id + '.json')
     state = json.loads(state_path.read_text()) if state_path.exists() else {**identity, 'operations': {}}
     assert state['realm'] == client.realm and state['date'] == when
-    operations = state['operations']
+    prices = [{key: row[key] for key in ('sku', 'target_price', 'target_cost', 'SalesTaxIncluded', 'PurchaseTaxIncluded') if key in row}
+              for row in counts if any(target in row for target, *_ in PRICE_FIELDS)]
+    price_identity = {'realm': client.realm, 'date': when, 'prices': sorted(prices, key=lambda row: row['sku'])}
+    # Normalize money so 1.00 and 1 use the same retry identity.
+    for row in price_identity['prices']:
+        for target, *_ in PRICE_FIELDS:
+            if target in row:
+                row[target] = str(Decimal(row[target]).normalize())
+    price_id = hashlib.sha256(json.dumps(price_identity, sort_keys=True).encode()).hexdigest()
+    price_path = Path(state_dir) / ('prices-' + price_id + '.json')
+    price_state = json.loads(price_path.read_text()) if price_path.exists() else {**price_identity, 'operations': {}}
+    assert price_state['realm'] == client.realm and price_state['date'] == when
     preflight_failed = any(row['result'] == 'error' for row in plan)
     if preflight_failed:
         LOG.error('CSV preflight failed; no QuickBooks writes will be made')
-    fields = ['row', 'sku', 'item_id', 'old_qty', 'target_qty', 'difference', 'result', 'detail']
-    writer = csv.DictWriter(report, fieldnames=fields)
+    fields = ['row', 'sku', 'item_id', 'old_qty', 'target_qty', 'difference',
+              'old_price', 'target_price', 'old_cost', 'target_cost',
+              'quantity_result', 'price_result', 'result', 'detail']
+    writer = csv.DictWriter(report, fieldnames=fields, extrasaction='ignore')
     writer.writeheader()
-    errors = 0
-    changed = 0
+    errors = changed = 0
     for row in plan:
-        operation = operations.get(row['sku'])
-        if operation and operation['status'] == 'applied':
-            row.update(result='already_applied', detail='This dated stock count was previously imported')
-        elif row['result'] == 'error':
+        row.update(quantity_result='not_requested', price_result='not_requested')
+        if row['result'] == 'error':
             errors += 1
         elif preflight_failed and apply:
             row['result'] = 'not_applied'
-        elif apply and (row['result'] == 'would_update' or operation):
+        else:
             try:
-                if not operation:
-                    item = client.item(row['item_id'])
-                    validate_item(item, row['sku'], when)
-                    if quantity(item.get('QtyOnHand'), 'Current quantity') != Decimal(row['old_qty']):
-                        raise SyncError('Quantity changed during preflight; rerun to review a fresh snapshot')
-                    request_id = 'stkimp-' + hashlib.sha256((batch_id + '\0' + row['sku']).encode()).hexdigest()[:40]
-                    operation = {'request_id': request_id, 'payload': update_payload(item, row['target_qty'], when),
-                                 'status': 'pending'}
-                    operations[row['sku']] = operation
-                    save_state(state_path, state)
-                if str(operation['payload'].get('Id')) != row['item_id'] or operation['payload'].get('Sku') != row['sku']:
-                    raise SyncError('Pending request refers to a different item; manual review required')
-                # Resume the original request with the same payload and request ID,
-                # even if a timeout obscured the result of the first attempt.
-                result = client.update(operation['payload'], operation['request_id'])
-                if str(result.get('Id')) != row['item_id'] or quantity(result.get('QtyOnHand'), 'Returned quantity') != Decimal(row['target_qty']):
-                    raise SyncError('Returned item/quantity differs; review the request before retrying')
-                operation['status'] = 'applied'
-                save_state(state_path, state)
-                row['result'] = 'updated'
-                changed += 1
+                phases = [
+                    ('quantity_result', bool(row['target_qty']), state, state_path, batch_id, quantity_operation),
+                    ('price_result', any(target in row for target, *_ in PRICE_FIELDS), price_state, price_path, price_id, price_operation),
+                ]
+                for key, requested, ledger, path, identifier, execute in phases:
+                    if not requested:
+                        continue
+                    operation = ledger['operations'].get(row['sku'])
+                    if operation and operation['status'] == 'applied':
+                        row[key] = 'already_applied'
+                    elif not apply:
+                        if operation:
+                            row[key] = 'pending_request'
+                        elif key == 'quantity_result':
+                            row[key] = 'unchanged' if Decimal(row['target_qty']) == Decimal(row['old_qty']) else 'would_update'
+                        else:
+                            row[key] = 'would_update' if any(
+                                Decimal(row[target]) != Decimal(row['old_' + target[7:]])
+                                for target, *_ in PRICE_FIELDS if target in row) else 'unchanged'
+                    elif key == 'quantity_result':
+                        row[key] = execute(client, row, when, identifier, ledger, path)
+                    else:
+                        row[key] = execute(client, row, identifier, ledger, path)
+                statuses = [row['quantity_result'], row['price_result']]
+                row['result'] = next((status for status in ('pending_request', 'updated', 'would_update', 'unchanged') if status in statuses), 'already_applied')
+                if row['result'] == 'pending_request':
+                    row['detail'] = 'Resume the saved request with its existing request ID'
+                    errors += 1
             except (SyncError, ValueError, KeyError) as error:
                 errors += 1
                 row.update(result='error', detail=str(error))
-        elif apply and row['result'] == 'unchanged' and not preflight_failed:
-            # This row was also part of the completed stocktake. A later rerun
-            # must not reset it after subsequent sales have changed its quantity.
-            operations[row['sku']] = {'status': 'applied', 'unchanged': True}
-            save_state(state_path, state)
-        elif not apply and operation:
-            row.update(result='pending_request', detail='An earlier request needs to be resumed with its existing request ID')
-            errors += 1
+        changed += 'updated' in (row['quantity_result'], row['price_result'])
         if row['result'] not in ('unchanged', 'already_applied'):
-            LOG.info('SKU %r: %s (%s -> %s)%s', row['sku'], row['result'], row['old_qty'], row['target_qty'],
-                     '; ' + row['detail'] if row['detail'] else '')
+            LOG.info('SKU %r: %s; quantity %s -> %s (%s); price %s -> %s; cost %s -> %s (%s)%s',
+                     row['sku'], row['result'], row['old_qty'], row['target_qty'], row['quantity_result'],
+                     row.get('old_price', ''), row.get('target_price', ''), row.get('old_cost', ''),
+                     row.get('target_cost', ''), row['price_result'], '; ' + row['detail'] if row['detail'] else '')
         writer.writerow(row)
         report.flush()
-    proposed = sum(r['result'] == 'would_update' for r in plan)
-    LOG.info('%s: %d stock rows, %d proposed, %d updated, %d errors; batch %s',
+    proposed = sum(row['result'] == 'would_update' for row in plan)
+    LOG.info('%s: %d inventory rows, %d proposed, %d updated, %d errors; quantity batch %s',
              'APPLY' if apply else 'DRY RUN', len(plan), proposed, changed, errors, batch_id[:12])
     return 1 if errors or preflight_failed else 0
 
@@ -262,7 +382,7 @@ def run_stock_import(path, when, apply=False, sku_column='SKU', quantity_column=
     try:
         when = adjustment_date(when)
         counts, skipped = read_counts(path, when, sku_column, quantity_column)
-        LOG.info('Read %d stock quantities; skipped %d non-stock/service or blank-count rows; adjustment date %s', len(counts), skipped, when)
+        LOG.info('Read %d inventory rows; skipped %d non-stock/service or empty rows; adjustment date %s', len(counts), skipped, when)
         directory = APP_DIR / 'logs/stock-import'
         directory.mkdir(parents=True, exist_ok=True, mode=0o700)
         fd = os.open(directory / 'import.lock', os.O_CREAT | os.O_RDWR, 0o600)

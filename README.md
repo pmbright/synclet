@@ -197,13 +197,18 @@ Preview the CSV first, especially zero quantities and backorders, before enablin
 `--apply` for all products. A missing Magento REST token fails before QuickBooks
 authentication is attempted.
 
-## Import counted stock from a spreadsheet CSV
+## Import stock, purchase costs and sales prices from CSV
 
-`stock-import` reads a CSV file and **replaces** the quantities on existing active
-QuickBooks inventory products, matched by SKU. It never creates products and does
-not import spreadsheet prices, costs, descriptions or account mappings. The
-current QuickBooks item is read immediately before an update, preserving those
-existing fields and using its `SyncToken` to detect concurrent edits.
+`stock-import` reads a CSV file and **replaces** quantities, purchase costs and
+sales prices on existing active QuickBooks inventory products, matched by SKU.
+It never creates products. The optional `Purchase Cost` column updates QBO's
+`PurchaseCost`; `Sales Price / Rate` updates `UnitPrice`. Missing columns or blank
+cells leave those values unchanged; an explicit `0` sets zero. Costs and prices
+must be nonnegative, finite decimal numbers no greater than 99999999999. Decimal
+precision such as `9.9029` is retained; amounts are not rounded to two places.
+Descriptions, tax settings and account mappings remain unchanged. When a supplied
+price/cost has an includes-tax flag in the CSV, it must match QBO's current setting;
+a mismatch stops preflight for review rather than silently changing tax treatment.
 
 For the supplied file, preview the 30 November 2026 stock count with:
 
@@ -215,7 +220,8 @@ flock -n /tmp/synclet.lock /usr/bin/python synclet.py stock-import \
 
 Add `--apply` to write after reviewing the CSV report. After a successful live
 import, the command immediately runs a full QBO-to-Magento stock sync with writes
-enabled. Dry runs and failed imports do not start the Magento sync. ISO dates such as
+enabled. This follow-up updates Magento stock, not Magento prices or costs.
+Dry runs and failed imports do not start the Magento sync. ISO dates such as
 `--date 2026-11-30` are also accepted. To append progress and the final summary
 to the existing application log when applying:
 
@@ -234,8 +240,9 @@ the spreadsheet count.
 
 Default columns are `SKU` and `Quantity on Hand`. Set `--sku-column` and
 `--quantity-column` for other headings. `Type=Stock`/`Inventory` rows are included;
-`Service` and `Non-stock` rows are skipped. Blank stock quantities are also skipped
-with a warning and leave the item unchanged; they never mean zero. Invalid numbers,
+`Service` and `Non-stock` rows are skipped. Blank stock quantities leave quantity
+unchanged, while any supplied price/cost on that inventory row can still be imported.
+Rows with no quantity, price or cost are skipped. Blank cells never mean zero. Invalid numbers,
 duplicate CSV SKUs, missing/ambiguous QBO matches and invalid dates are errors.
 Any preflight error prevents all writes. Zero, negative and fractional counts
 are supported. There is no Excel workbook reader; export `.xlsx`/`.xls` files as CSV.
@@ -243,8 +250,23 @@ are supported. There is no Excel workbook reader; export `.xlsx`/`.xls` files as
 Reports and private per-import state are stored under `logs/stock-import/`. The
 identity includes the company, date and complete set of SKU/count pairs. Completed
 rows, including rows already matching the count, are not applied again on a rerun
-of that same stocktake. **Retain the JSON state files**: they prevent stale counts
-being reapplied after later sales. State/report files contain no OAuth tokens.
+of that same stocktake. The quantity identity remains compatible with existing
+quantity-only imports. Costs/prices have a separate `prices-*.json` ledger whose
+identity includes the company, date and supplied prices/costs. Adding price columns
+to an already imported stocktake does not reset quantities after later sales.
+Repeated imports also leave already imported prices alone after subsequent edits;
+changed price targets form a new price batch. **Retain all JSON state files**.
+State/report files contain no OAuth tokens.
+
+The dry-run CSV shows old and target quantity, sales price and purchase cost,
+with separate `quantity_result` and `price_result` columns. Completed quantities
+can show `already_applied` while new prices show `would_update`. Price-only
+updates use a sparse Item request without `QtyOnHand` or `InvStartDate`; they
+change product defaults, not the historical valuation of the stocktake. A product
+needing quantity and price changes is updated in two stages with a fresh read and
+`SyncToken` for each. If the price stage fails, the completed quantity remains
+protected and the pending price request can be resumed. A failed/partial import
+does not start the Magento sync.
 
 Each write's payload and stable QuickBooks `requestid` are saved before sending it.
 An interrupted run resumes the original pending request with the same payload/ID,
@@ -253,7 +275,7 @@ are reported and successfully applied rows are skipped when rerun. Unexpected AP
 responses or a reused request rejected by QBO require review; a nonzero exit code
 means the import did not fully complete. Do not delete state files to force retries.
 
-For this UK installation, the implementation targets the Item resource with `QtyOnHand` and
+For quantity updates in this UK installation, the implementation targets the Item resource with `QtyOnHand` and
 the adjustment date in `InvStartDate`, preserving the rest of the read item and
 using `include=donotupdateaccountontxns`. The 30 November 2026 stocktake was
 successfully applied: 158 products updated with no errors, and a fresh read of

@@ -76,6 +76,31 @@ class CsvTests(unittest.TestCase):
         for value in ['31/11/2026', '2099-01-01']:
             with self.assertRaises(app.SyncError): app.adjustment_date(value)
 
+    def test_prices_accept_zero_and_precision_and_blank_quantity(self):
+        self.write([['BB-1', 'Stock', '', '0', '9.9029', 'Yes', 'No'],
+                    ['BB-2', 'Stock', '3', '', '', '', '']],
+                   ['SKU', 'Type', 'Quantity on Hand', 'Sales Price / Rate', 'Purchase Cost',
+                    'Price / Rate Includes Tax', 'Purchase Cost Includes Tax'])
+        rows, skipped = app.read_counts(self.path, WHEN)
+        self.assertEqual(skipped, 0)
+        self.assertEqual(rows[0]['target_qty'], '')
+        self.assertEqual(rows[0]['target_price'], '0')
+        self.assertEqual(rows[0]['target_cost'], '9.9029')
+        self.assertTrue(rows[0]['SalesTaxIncluded'])
+        self.assertFalse(rows[0]['PurchaseTaxIncluded'])
+        self.assertNotIn('target_price', rows[1])
+        self.assertNotIn('target_cost', rows[1])
+
+    def test_invalid_price_or_tax_flag_is_rejected_before_import(self):
+        for value in ['-1', 'NaN', 'Infinity', '=A1', '1,50', '100000000000']:
+            with self.subTest(value=value):
+                self.write([['BB-1', 'Stock', '3', value]],
+                           ['SKU', 'Type', 'Quantity on Hand', 'Purchase Cost'])
+                with self.assertRaises(app.SyncError): app.read_counts(self.path, WHEN)
+        self.write([['BB-1', '3', '10', 'perhaps']],
+                   ['SKU', 'Quantity on Hand', 'Sales Price / Rate', 'Price / Rate Includes Tax'])
+        with self.assertRaises(app.SyncError): app.read_counts(self.path, WHEN)
+
 
 class ImportTests(unittest.TestCase):
     def setUp(self):
@@ -230,6 +255,129 @@ class ImportTests(unittest.TestCase):
         self.assertEqual(parse_qs(urlsplit(url).query), {
             'requestid': ['stable-request-id'], 'include': ['donotupdateaccountontxns']})
         self.assertEqual(sent, payload)
+
+
+class PriceImportTests(unittest.TestCase):
+    """Exercise price updates alongside real quantity-ledger state on disk."""
+
+    setUp = ImportTests.setUp
+    run_import = ImportTests.run_import
+
+    def test_price_preview_shows_old_and_new_values_without_writes(self):
+        self.counts[0].update(target_qty='5', target_price='35', target_cost='9.9029')
+        code, rows = self.run_import()
+        self.assertEqual(code, 0)
+        self.assertEqual(rows[0]['quantity_result'], 'unchanged')
+        self.assertEqual(rows[0]['price_result'], 'would_update')
+        self.assertEqual(rows[0]['old_price'], '30.5')
+        self.assertEqual(rows[0]['target_cost'], '9.9029')
+        self.client.update.assert_not_called()
+        self.assertEqual(list(self.path.glob('*.json')), [])
+
+    def test_adding_prices_reuses_legacy_stocktake_ledger_after_later_sales(self):
+        # This first call creates the exact quantity state used before price import existed.
+        self.assertEqual(self.run_import(True)[0], 0)
+        legacy, = self.path.glob('*.json')
+        legacy_bytes = legacy.read_bytes()
+        self.client.inventory.return_value = [item(qty=8)]
+        self.client.item.return_value = item(qty=8)
+        updated = item(qty=8)
+        updated.update(UnitPrice=35, PurchaseCost=9.9029)
+        self.client.update.return_value = updated
+        self.client.update.reset_mock()
+        self.counts[0].update(target_price='35', target_cost='9.9029')
+        code, rows = self.run_import(True)
+        self.assertEqual(code, 0)
+        self.assertEqual(rows[0]['quantity_result'], 'already_applied')
+        self.assertEqual(rows[0]['price_result'], 'updated')
+        payload, _ = self.client.update.call_args.args
+        self.assertEqual(payload, {'Id': '1', 'SyncToken': '4', 'sparse': True,
+                                   'UnitPrice': 35, 'PurchaseCost': 9.9029})
+        self.client.update.assert_called_once()
+        self.assertEqual(legacy.read_bytes(), legacy_bytes)
+
+    def test_blank_quantity_price_only_update_does_not_adjust_stock(self):
+        self.counts[0].update(target_qty='', target_cost='0')
+        updated = item(qty=7)
+        updated['PurchaseCost'] = 0
+        self.client.item.return_value = item(qty=7)
+        self.client.update.return_value = updated
+        code, rows = self.run_import(True)
+        self.assertEqual(code, 0)
+        payload, _ = self.client.update.call_args.args
+        self.assertEqual(set(payload), {'Id', 'SyncToken', 'sparse', 'PurchaseCost'})
+        self.assertEqual(rows[0]['quantity_result'], 'not_requested')
+        self.assertEqual(len(list(self.path.glob('*.json'))), 1)
+
+    def test_both_phases_use_fresh_item_and_separate_reports(self):
+        self.counts[0].update(target_price='35')
+        after_quantity = item(qty=9)
+        after_quantity['SyncToken'] = '5'
+        after_prices = copy.deepcopy(after_quantity)
+        after_prices['UnitPrice'] = 35
+        self.client.item.side_effect = [item(), after_quantity]
+        self.client.update.side_effect = [after_quantity, after_prices]
+        code, rows = self.run_import(True)
+        self.assertEqual(code, 0)
+        self.assertEqual(rows[0]['quantity_result'], 'updated')
+        self.assertEqual(rows[0]['price_result'], 'updated')
+        self.assertEqual(self.client.update.call_args_list[1].args[0]['SyncToken'], '5')
+        self.assertEqual(len(list(self.path.glob('*.json'))), 2)
+
+    def test_price_failure_retry_never_repeats_successful_stock_update(self):
+        self.counts[0].update(target_price='35')
+        after_quantity = item(qty=9)
+        self.client.item.side_effect = [item(), after_quantity]
+        self.client.update.side_effect = [after_quantity, app.SyncError('timeout')]
+        self.assertEqual(self.run_import(True)[0], 1)
+        pending = self.client.update.call_args
+        self.client.inventory.return_value = [item(qty=8)]
+        updated = item(qty=8)
+        updated['UnitPrice'] = 35
+        self.client.update.side_effect = None
+        self.client.update.return_value = updated
+        self.client.item.reset_mock()
+        self.assertEqual(self.run_import(True)[0], 0)
+        self.assertEqual(self.client.update.call_args, pending)
+        self.client.item.assert_not_called()
+        self.assertEqual(self.client.update.call_count, 3)
+
+    def test_price_or_tax_change_during_preflight_stops_price_write(self):
+        self.counts[0].update(target_qty='', target_price='35', SalesTaxIncluded=False)
+        for changes in ({'UnitPrice': 31}, {'SalesTaxIncluded': True}):
+            with self.subTest(changes=changes):
+                current = item()
+                current.update(changes)
+                self.client.item.return_value = current
+                self.assertEqual(self.run_import(True)[0], 1)
+                self.client.update.assert_not_called()
+
+    def test_tax_mismatch_preflight_prevents_every_write(self):
+        self.counts[0].update(target_price='35', SalesTaxIncluded=True)
+        self.counts.append({'row': 3, 'sku': 'BB-2', 'target_qty': '9'})
+        self.client.inventory.return_value = [item(), item('BB-2', '2')]
+        code, rows = self.run_import(True)
+        self.assertEqual(code, 1)
+        self.assertIn('includes-tax', rows[0]['detail'])
+        self.assertEqual(rows[1]['result'], 'not_applied')
+        self.client.update.assert_not_called()
+
+    def test_repeat_price_import_does_not_reset_later_price_changes(self):
+        self.counts[0].update(target_qty='', target_price='35')
+        updated = item()
+        updated['UnitPrice'] = 35
+        self.client.update.return_value = updated
+        self.assertEqual(self.run_import(True)[0], 0)
+        self.client.inventory.return_value = [item()]
+        self.assertEqual(self.run_import(True)[1][0]['price_result'], 'already_applied')
+        self.client.update.assert_called_once()
+
+    def test_wrong_returned_price_is_not_marked_applied(self):
+        self.counts[0].update(target_qty='', target_price='35')
+        self.client.update.return_value = item()
+        self.assertEqual(self.run_import(True)[0], 1)
+        ledger, = self.path.glob('prices-*.json')
+        self.assertEqual(json.loads(ledger.read_text())['operations']['BB-1']['status'], 'pending')
 
 
 if __name__ == '__main__':
