@@ -214,7 +214,17 @@ flock -n /tmp/synclet.lock /usr/bin/python synclet.py stock-import \
 ```
 
 Add `--apply` to write after reviewing the CSV report. ISO dates such as
-`--date 2026-11-30` are also accepted. The date must not be in the future or precede
+`--date 2026-11-30` are also accepted. To append progress and the final summary
+to the existing application log when applying:
+
+```sh
+flock -n /tmp/synclet.lock /usr/bin/python synclet.py stock-import \
+  /home/rocky/tmp/bbwear-products-20261122-james.csv --date 30/11/2026 --apply \
+  >> logs/synclet.log 2>&1
+```
+
+Run this from the application directory, with `logs/` already present.
+The date must not be in the future or precede
 the item's inventory start date. Per-row `Quantity as-of Date` values, if present,
 must agree with `--date`. This sets the supplied totals and dates the adjustment;
 it does not calculate a historical stock balance or deduct subsequent sales from
@@ -243,8 +253,11 @@ means the import did not fully complete. Do not delete state files to force retr
 
 For this UK installation, the implementation targets the Item resource with `QtyOnHand` and
 the adjustment date in `InvStartDate`, preserving the rest of the read item and
-using `include=donotupdateaccountontxns`. A live write has not yet been validated;
-the completed live preview only reads quantities. It does not use the dedicated Inventory
+using `include=donotupdateaccountontxns`. The 30 November 2026 stocktake was
+successfully applied: 158 products updated with no errors, and a fresh read of
+QuickBooks confirmed all 877 imported quantities matched the CSV. The initial
+write was also checked for preserved product fields, and the user verified the import.
+It does not use the dedicated Inventory
 Adjustment endpoint, which Intuit documents as US-only. This creates a stock
 adjustment, not a supplier bill or purchase receipt. References:
 [Item API](https://developer.intuit.com/app/developer/qbo/docs/api/accounting/all-entities/Item),
