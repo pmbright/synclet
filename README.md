@@ -1,9 +1,72 @@
 # Synclet
 
 Synclet runs a Magento-to-QuickBooks invoice sync or pulls QuickBooks quantities,
-base sales prices and costs into
-Magento, then exits. It is scheduled by cron; it is not a daemon or an installed
-Python package.
+base sales prices and costs into Magento, then exits. It is scheduled by cron;
+it is not a daemon or an installed Python package.
+
+**QuickBooks Online (QBO) is the inventory master and source of truth for stock
+quantities, purchase costs and base sales prices.** Magento receives those values
+from QBO. Make stock and pricing corrections in QBO, or use an approved CSV import
+to update QBO first. Changes made only in Magento can be overwritten by the next
+QBO-to-Magento sync.
+
+The two flows are:
+
+- **Orders/invoices: Magento → QBO.** Export eligible Magento orders as QBO invoices.
+- **Inventory/prices/costs: QBO → Magento.** Copy the current master values from QBO;
+  `stock-sync` never sends Magento catalog values back into QBO.
+
+A stocktake follows **CSV → QBO → Magento**. The CSV import updates the selected
+fields in QBO. A quantity import then runs the Magento sync automatically; after
+a cost/price-only import, run `stock-sync --apply` or let the next scheduled job
+propagate QBO's values to Magento.
+
+## Example commands
+
+Run from the deployed application directory with its `.env` and shared QBO token
+file in place. All examples use the cron lock and **append** output to the existing
+log. Commands containing `--apply`, and the invoice `sync` command, perform live writes.
+
+```sh
+cd /home/rocky/synclet
+
+# Live invoice sync: Magento orders -> QBO invoices.
+flock -n /tmp/synclet.lock /usr/bin/python synclet.py sync >> logs/synclet.log 2>&1
+
+# Read-only preview: compare Magento with QBO's master quantities, prices and costs.
+flock -n /tmp/synclet.lock /usr/bin/python synclet.py stock-sync >> logs/synclet.log 2>&1
+
+# Live catalog sync: apply QBO's master quantities, prices and costs to Magento.
+flock -n /tmp/synclet.lock /usr/bin/python synclet.py stock-sync --apply >> logs/synclet.log 2>&1
+
+# Read-only CSV preview: purchase costs only; quantities and sales prices are excluded.
+flock -n /tmp/synclet.lock /usr/bin/python synclet.py stock-import \
+  /home/rocky/tmp/bbwear-products-20261122-james.csv --date 30/11/2026 --update cost \
+  >> logs/synclet.log 2>&1
+
+# Live CSV import: apply purchase costs to QBO only after reviewing the preview.
+flock -n /tmp/synclet.lock /usr/bin/python synclet.py stock-import \
+  /home/rocky/tmp/bbwear-products-20261122-james.csv --date 30/11/2026 --update cost --apply \
+  >> logs/synclet.log 2>&1
+
+# Read-only CSV preview: select both costs and sales prices, leaving quantities alone.
+flock -n /tmp/synclet.lock /usr/bin/python synclet.py stock-import \
+  /home/rocky/tmp/bbwear-products-20261122-james.csv --date 30/11/2026 --update cost,price \
+  >> logs/synclet.log 2>&1
+
+# Inspect recent output, or follow it while a job runs.
+tail -n 50 logs/synclet.log
+tail -f logs/synclet.log
+```
+
+For other imports use `--update quantity`, `--update price`, or
+`--update quantity,cost,price`. Omitting `--update` selects **quantity only**.
+Replace the example CSV path and date for a new stocktake. Keep the import's JSON
+state files so rerunning a completed stocktake does not reset values after later
+sales or edits. Detailed previews and results are saved in `logs/stock-import/`
+and `logs/stock-sync/`.
+
+## Scheduled runs
 
 ```cron
 */30 * * * * cd /home/rocky/synclet && flock -n /tmp/synclet.lock /bin/sh -c '/usr/bin/python synclet.py sync && /usr/bin/python synclet.py stock-sync --apply' >> /home/rocky/synclet/logs/synclet.log 2>&1
@@ -111,7 +174,7 @@ The original code remains in Git history.
 
 ## Stock synchronization
 
-Stock uses the same QuickBooks connection, company and token file as the invoice
+**QBO is the master; the sync direction is QBO → Magento.** Stock uses the same QuickBooks connection, company and token file as the invoice
 exporter. It reads all active QuickBooks `Inventory` items and matches `Sku` exactly
 to Magento SKU. BBwear keeps the QuickBooks Product/Service Name and SKU equal to
 Magento SKU; no separate mapping is needed. Only the QuickBooks SKU field is used
@@ -213,6 +276,9 @@ Preview the CSV first, especially zero quantities and backorders, before enablin
 authentication is attempted.
 
 ## Import stock, purchase costs and sales prices from CSV
+
+This is a controlled update to the **QBO inventory master**, not an import into
+Magento. QBO remains the source for the subsequent Magento sync.
 
 `stock-import` reads a CSV file and **replaces** quantities, purchase costs and
 sales prices on existing active QuickBooks inventory products, matched by SKU.
