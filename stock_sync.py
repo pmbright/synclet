@@ -148,7 +148,7 @@ class Magento:
             raise SyncError("Magento returned no stock item ID")
         attributes = {attribute['attribute_code']: attribute['value']
                       for attribute in product.get('custom_attributes', [])}
-        stock.update(price=product['price'], cost=attributes.get('cost'),
+        stock.update(price=product.get('price'), cost=attributes.get('cost'),
                      tax_class_id=attributes.get('tax_class_id'))
         return stock
 
@@ -232,7 +232,8 @@ def sync(qbo, magento, report, apply=False, skus=None):
                            price_result='skipped_product_type', cost_result='skipped_product_type')
             else:
                 managed = flag(stock['manage_stock'])
-                row['old_price'] = catalog_money(stock['price'], f'Magento price for {sku}')
+                price = stock.get('price')
+                row['old_price'] = catalog_money(0 if price in (None, '') else price, f'Magento price for {sku}')
                 cost = stock.get('cost')
                 row['old_cost'] = catalog_money(0 if cost in (None, '') else cost, f'Magento cost for {sku}')
                 if managed:

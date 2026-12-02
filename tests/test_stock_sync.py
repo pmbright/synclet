@@ -137,6 +137,12 @@ class SyncTests(unittest.TestCase):
         self.magento.update_price.assert_called_once()
         self.magento.update_cost.assert_called_once()
 
+    def test_unset_magento_price_and_cost_are_compared_as_zero(self):
+        self.magento.stock.return_value.update(price=None, cost=None)
+        self.assertEqual(self.run_sync(True), 0)
+        self.magento.update_price.assert_called_once_with('BB-1', app.Decimal('30.500000'))
+        self.magento.update_cost.assert_called_once_with('BB-1', app.Decimal('12.250000'))
+
     def test_invalid_qbo_price_prevents_all_writes(self):
         invalid = item('2', 'BB-2')
         invalid['UnitPrice'] = 'NaN'
@@ -245,6 +251,15 @@ class ClientTests(unittest.TestCase):
         self.assertEqual(http.request.call_args.args, (
             'POST', 'https://shop.example.invalid/rest/all/V1/products/cost', 'test-token',
             {'prices': [{'sku': 'SUIT /L', 'store_id': 0, 'cost': 9.9029}]}))
+
+    def test_product_without_price_or_cost_still_returns_its_stock_snapshot(self):
+        http = Mock()
+        with patch.dict(os.environ, {'MAGENTO_ACCESS_TOKEN': 'test-token'}):
+            client = app.Magento({'rest_url': 'https://shop.example.invalid/rest/all/V1'}, http)
+        http.request.side_effect = [{'type_id': 'simple'}, {'item_id': 4}]
+        stock = client.stock('BB-1')
+        self.assertIsNone(stock['price'])
+        self.assertIsNone(stock['cost'])
 
     def test_http_200_with_price_rejection_is_a_failure(self):
         http = Mock()
