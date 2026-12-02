@@ -61,9 +61,9 @@ tail -f logs/synclet.log
 
 For other imports use `--update quantity`, `--update price`, or
 `--update quantity,cost,price`. Omitting `--update` selects **quantity only**.
-Replace the example CSV path and date for a new stocktake. Keep the import's JSON
-state files so rerunning a completed stocktake does not reset values after later
-sales or edits. Detailed previews and results are saved in `logs/stock-import/`
+Replace the example CSV path and date for a new stocktake. Successful imports add
+per-field imported flags to that CSV; rerunning the marked file skips completed
+fields. Recovery JSON is temporary and is deleted after success. Detailed previews and results are saved in `logs/stock-import/`
 and `logs/stock-sync/`.
 
 ## Scheduled runs
@@ -349,16 +349,30 @@ duplicate CSV SKUs, missing/ambiguous QBO matches and invalid dates are errors.
 Any preflight error prevents all writes. Zero, negative and fractional counts
 are supported. There is no Excel workbook reader; export `.xlsx`/`.xls` files as CSV.
 
-Reports and private per-import state are stored under `logs/stock-import/`. The
-identity includes the company, date and complete set of SKU/count pairs. Completed
-rows, including rows already matching the count, are not applied again on a rerun
-of that same stocktake. The quantity identity remains compatible with existing
-quantity-only imports. Costs/prices have a separate `prices-*.json` ledger whose
-identity includes the company, date and supplied prices/costs. Adding price columns
-to an already imported stocktake does not reset quantities after later sales.
-Repeated imports also leave already imported prices alone after subsequent edits;
-changed price targets form a new price batch. **Retain all JSON state files**.
-State/report files contain no OAuth tokens.
+CSV reports remain under `logs/stock-import/`. The **source CSV itself** receives
+`Quantity Imported`, `Cost Imported` and `Price Imported` columns. `Yes` means
+that field was imported successfully or already matched QBO. Only selected,
+nonblank fields are marked. A partial failure marks completed fields and leaves
+failed fields unmarked. Subsequent runs skip marked fields, even if QBO has
+changed after later sales. Dry runs never alter the CSV or its flags.
+
+Recovery JSON lives in `tmp/stock-import/`, not in the logs or database. It records
+pending request IDs and exact payloads so an interrupted QBO write can be resumed
+safely. **Keep it while an import is failed or incomplete.** After every selected
+field succeeds and its CSV flag is saved, the command deletes that import's JSON.
+Other incomplete imports are left alone; the shared lock file remains in place.
+Older matching JSON under `logs/stock-import/` is still recognised, used to backfill
+CSV flags, and removed only once that import finishes successfully.
+
+The CSV is rewritten atomically after successful rows, preserving its data columns,
+encoding/BOM and file permissions. If it is edited during the run, the importer
+stops rather than overwriting those edits; completed QBO requests remain recorded
+for recovery. Do not edit the file or delete recovery files during an incomplete
+import. If a completed CSV is reused for new values, **clear the corresponding
+imported flags first**. Keep the marked copy for retries; an unmarked copy is a
+new import once its temporary state has been cleaned up. New intentional imports
+use fresh request IDs; retries keep the original IDs. A completed, disposable
+stocktake CSV can then be discarded—no permanent import history is required.
 
 Import log lines name each field explicitly, for example:
 `quantity: not selected; price: not selected; cost: 69.30 -> 71.03 (updated)`.
@@ -396,8 +410,8 @@ Use the same external `/tmp/synclet.lock` as the scheduled invoice/stock jobs; i
 held across both the import and the follow-up Magento sync. Both stages write to
 the same redirected log and keep their own CSV reports. A Magento sync failure
 returns a nonzero exit code even though the QBO import succeeded; review the
-stock-sync report and retry `stock-sync --apply` as needed. Previously completed
-import rows remain protected by their JSON state. A successful rerun of the same
+stock-sync report and retry `stock-sync --apply` as needed; that sync reads current QBO values and needs no recovery JSON. Previously completed
+import rows remain protected by their CSV flags. A successful rerun of the same
 quantity import also runs the Magento sync using current QBO quantities. No import schedule
 is installed automatically.
 

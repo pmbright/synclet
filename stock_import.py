@@ -6,16 +6,19 @@ from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
 import fcntl
 import hashlib
 import json
+import io
 import logging
 import os
 from pathlib import Path
 import tempfile
+import uuid
 from urllib.parse import quote, urlencode
 
 from config import APP_DIR, QBO_CONFIG
 from stock_sync import ApiError, Http, QuickBooks, SyncError
 
 LOG = logging.getLogger('stock-import')
+IMPORTED_COLUMNS = {'quantity': 'Quantity Imported', 'cost': 'Cost Imported', 'price': 'Price Imported'}
 PRICE_FIELDS = (
     ('target_price', 'UnitPrice', 'Sales Price / Rate', 'SalesTaxIncluded', 'Price / Rate Includes Tax'),
     ('target_cost', 'PurchaseCost', 'Purchase Cost', 'PurchaseTaxIncluded', 'Purchase Cost Includes Tax'),
@@ -115,6 +118,13 @@ def read_counts(path, when, sku_column='SKU', quantity_column='Quantity on Hand'
                 raise SyncError(f'CSV row {line}: duplicate SKU {sku!r}')
             seen.add(sku)
             count = {'row': line, 'sku': sku, 'target_qty': ''}
+            imported = {}
+            for field in selected:
+                value = (row.get(IMPORTED_COLUMNS[field]) or '').strip()
+                if value and included_tax(value, f'CSV row {line}, {IMPORTED_COLUMNS[field]}'):
+                    imported[field] = True
+            if imported:
+                count['_imported'] = imported
             label = f'CSV row {line}, SKU {sku!r}'
             for target, field, column, tax_field, tax_column in PRICE_FIELDS:
                 if target[7:] in selected and (row.get(column) or '').strip():
@@ -129,12 +139,74 @@ def read_counts(path, when, sku_column='SKU', quantity_column='Quantity on Hand'
                 skipped += 1
                 continue
             source_date = (row.get('Quantity as-of Date') or '').strip()
-            if count['target_qty'] and source_date and adjustment_date(source_date) != when:
+            if count['target_qty'] and not imported.get('quantity') and source_date and adjustment_date(source_date) != when:
                 raise SyncError(f'CSV row {line}: as-of date differs from --date')
             counts.append(count)
     if not counts:
         raise SyncError('CSV contains no inventory quantities, costs or prices to import')
     return counts, skipped
+
+
+class CsvProgress:
+    """Atomically mark successful fields in the source CSV after JSON is saved."""
+    def __init__(self, path):
+        self.path = Path(path).resolve()
+        self.original = self.path.read_bytes()
+        self.encoding = 'utf-8-sig' if self.original.startswith(b'\xef\xbb\xbf') else 'utf-8'
+        reader = csv.DictReader(io.StringIO(self.original.decode(self.encoding), newline=''))
+        self.headers = list(reader.fieldnames or [])
+        self.rows = list(reader)
+        self.mode = self.path.stat().st_mode & 0o777
+        self.newline = '\r\n' if b'\r\n' in self.original else '\n'
+        # Fail before QBO writes if atomic replacement cannot be prepared here.
+        fd, name = tempfile.mkstemp(prefix='.synclet-csv-', dir=self.path.parent)
+        os.close(fd)
+        Path(name).unlink()
+
+    def check(self):
+        if self.path.read_bytes() != self.original:
+            raise SyncError('Source CSV changed during import; edits preserved. Review saved requests before resuming')
+
+    def __call__(self, row):
+        successes = {'updated', 'unchanged', 'already_applied'}
+        marked = []
+        if row.get('target_qty') and row['quantity_result'] in successes:
+            marked.append('quantity')
+        if row['price_result'] in successes:
+            marked.extend(field for field in ('cost', 'price') if row.get('target_' + field) is not None)
+        if not marked:
+            return
+        source = self.rows[int(row['row']) - 2]
+        if all(source.get(IMPORTED_COLUMNS[field]) == 'Yes' for field in marked):
+            return
+        self.check()
+        for column in IMPORTED_COLUMNS.values():
+            if column not in self.headers:
+                self.headers.append(column)
+        for field in marked:
+            source[IMPORTED_COLUMNS[field]] = 'Yes'
+        buffer = io.StringIO(newline='')
+        writer = csv.DictWriter(buffer, fieldnames=self.headers, lineterminator=self.newline)
+        writer.writeheader()
+        writer.writerows(self.rows)
+        data = buffer.getvalue().encode(self.encoding)
+        fd, name = tempfile.mkstemp(prefix='.synclet-csv-', dir=self.path.parent)
+        try:
+            with os.fdopen(fd, 'wb') as handle:
+                os.fchmod(handle.fileno(), self.mode)
+                handle.write(data)
+                handle.flush()
+                os.fsync(handle.fileno())
+            self.check()
+            os.replace(name, self.path)
+            directory_fd = os.open(self.path.parent, os.O_RDONLY | os.O_DIRECTORY)
+            try:
+                os.fsync(directory_fd)
+            finally:
+                os.close(directory_fd)
+            self.original = data
+        finally:
+            Path(name).unlink(missing_ok=True)
 
 
 class StockImportClient(QuickBooks):
@@ -184,6 +256,12 @@ def build_plan(counts, items, when):
     plan = []
     for count in counts:
         row = dict(count)
+        imported = row.get('_imported', {})
+        requested = (['quantity'] if row['target_qty'] else []) + [target[7:] for target, *_ in PRICE_FIELDS if target in row]
+        if requested and all(imported.get(field) for field in requested):
+            row.update(item_id='', old_qty='', difference='', result='already_applied', detail='')
+            plan.append(row)
+            continue
         matches = by_sku.get(row['sku'], [])
         row.update(item_id='', old_qty='', difference='', result='error', detail='')
         if len(matches) != 1:
@@ -191,13 +269,13 @@ def build_plan(counts, items, when):
         else:
             item = matches[0]
             try:
-                validate_item(item, row['sku'], when if row['target_qty'] else None)
+                validate_item(item, row['sku'], when if row['target_qty'] and not imported.get('quantity') else None)
                 current = quantity(item.get('QtyOnHand'), 'QuickBooks quantity')
-                target = quantity(row['target_qty'], 'CSV quantity') if row['target_qty'] else current
+                target = quantity(row['target_qty'], 'CSV quantity') if row['target_qty'] and not imported.get('quantity') else current
                 row.update(item_id=str(item['Id']), old_qty=str(current), difference=str(target-current),
                            result='unchanged' if target == current else 'would_update')
                 for target_key, field, column, tax_field, _ in PRICE_FIELDS:
-                    if target_key in row:
+                    if target_key in row and not imported.get(target_key[7:]):
                         # QBO omits optional monetary fields when their value is zero.
                         old = money(item.get(field, 0), f'QuickBooks {field}')
                         row['old_' + target_key[7:]] = str(old)
@@ -262,7 +340,7 @@ def quantity_operation(client, row, when, batch_id, state, path):
         validate_item(item, row['sku'], when)
         if quantity(item.get('QtyOnHand'), 'Current quantity') != Decimal(row['old_qty']):
             raise SyncError('Quantity changed during preflight; rerun to review a fresh snapshot')
-        request_id = 'stkimp-' + hashlib.sha256((batch_id + '\0' + row['sku']).encode()).hexdigest()[:40]
+        request_id = 'stkimp-' + hashlib.sha256((state.get('request_seed', batch_id) + '\0' + row['sku']).encode()).hexdigest()[:40]
         operation = {'request_id': request_id, 'payload': update_payload(item, row['target_qty'], when),
                      'status': 'pending'}
         operations[row['sku']] = operation
@@ -282,7 +360,8 @@ def price_operation(client, row, batch_id, state, path):
     operation = operations.get(row['sku'])
     if operation and operation['status'] == 'applied':
         return 'already_applied'
-    requested = [(target, field, tax_field) for target, field, _, tax_field, _ in PRICE_FIELDS if target in row]
+    requested = [(target, field, tax_field) for target, field, _, tax_field, _ in PRICE_FIELDS
+                 if target in row and not row.get('_imported', {}).get(target[7:])]
     if not operation and all(qbo_money(row[target], target) == money(row['old_' + target[7:]], target) for target, _, _ in requested):
         operations[row['sku']] = {'status': 'applied', 'unchanged': True}
         save_state(path, state)
@@ -300,7 +379,7 @@ def price_operation(client, row, batch_id, state, path):
         payload = {'Id': item['Id'], 'SyncToken': item['SyncToken'], 'sparse': True}
         payload.update({field: float(qbo_money(row[target], field)) for target, field, _ in requested})
         operation = {'status': 'pending', 'sku': row['sku'], 'payload': payload,
-                     'request_id': 'priceimp-' + hashlib.sha256((batch_id + '\0' + row['sku']).encode()).hexdigest()[:40]}
+                     'request_id': 'priceimp-' + hashlib.sha256((state.get('request_seed', batch_id) + '\0' + row['sku']).encode()).hexdigest()[:40]}
         operations[row['sku']] = operation
         save_state(path, state)
     payload = operation['payload']
@@ -323,6 +402,9 @@ def import_log_details(row):
             ('quantity', 'target_qty', 'old_qty', 'quantity_result'),
             ('price', 'effective_price', 'old_price', 'price_result'),
             ('cost', 'effective_cost', 'old_cost', 'price_result')):
+        if row.get('_imported', {}).get(label):
+            parts.append(f'{label}: already imported')
+            continue
         if row.get(target, '') == '':
             parts.append(f'{label}: not selected')
             continue
@@ -345,7 +427,7 @@ def import_log_details(row):
     return '; '.join(parts)
 
 
-def import_counts(client, counts, when, state_dir, report, apply=False):
+def import_counts(client, counts, when, state_dir, report, apply=False, progress=None, legacy_dir=None):
     """Keep the original quantity ledger identity and separate price retry state."""
     plan = build_plan(counts, client.inventory(), when)
     identity = {'realm': client.realm, 'date': when,
@@ -353,7 +435,12 @@ def import_counts(client, counts, when, state_dir, report, apply=False):
                                  for r in counts if r['target_qty'])}
     batch_id = hashlib.sha256(json.dumps(identity, sort_keys=True).encode()).hexdigest()
     state_path = Path(state_dir) / (batch_id + '.json')
-    state = json.loads(state_path.read_text()) if state_path.exists() else {**identity, 'operations': {}}
+    def load_state(path, identity):
+        source = path
+        if not source.exists() and legacy_dir is not None:
+            source = Path(legacy_dir) / path.name
+        return json.loads(source.read_text()) if source.exists() else {**identity, 'request_seed': uuid.uuid4().hex, 'operations': {}}
+    state = load_state(state_path, identity)
     assert state['realm'] == client.realm and state['date'] == when
     prices = [{key: row[key] for key in ('sku', 'target_price', 'target_cost', 'SalesTaxIncluded', 'PurchaseTaxIncluded') if key in row}
               for row in counts if any(target in row for target, *_ in PRICE_FIELDS)]
@@ -365,7 +452,7 @@ def import_counts(client, counts, when, state_dir, report, apply=False):
                 row[target] = str(Decimal(row[target]).normalize())
     price_id = hashlib.sha256(json.dumps(price_identity, sort_keys=True).encode()).hexdigest()
     price_path = Path(state_dir) / ('prices-' + price_id + '.json')
-    price_state = json.loads(price_path.read_text()) if price_path.exists() else {**price_identity, 'operations': {}}
+    price_state = load_state(price_path, price_identity)
     assert price_state['realm'] == client.realm and price_state['date'] == when
     preflight_failed = any(row['result'] == 'error' for row in plan)
     if preflight_failed:
@@ -392,7 +479,15 @@ def import_counts(client, counts, when, state_dir, report, apply=False):
                     if not requested:
                         continue
                     operation = ledger['operations'].get(row['sku'])
-                    if operation and operation['status'] == 'applied':
+                    field_names = ['quantity'] if key == 'quantity_result' else [target[7:] for target, *_ in PRICE_FIELDS if target in row]
+                    marked = row.get('_imported', {})
+                    if operation and operation['status'] == 'pending':
+                        payload_fields = {'quantity': 'QtyOnHand', 'cost': 'PurchaseCost', 'price': 'UnitPrice'}
+                        if any(marked.get(field) and payload_fields[field] in operation['payload'] for field in field_names):
+                            raise SyncError('CSV imported flag conflicts with a pending request; review before retrying')
+                    if all(marked.get(field) for field in field_names):
+                        row[key] = 'already_applied'
+                    elif operation and operation['status'] == 'applied':
                         row[key] = 'already_applied'
                     elif not apply:
                         if operation:
@@ -402,7 +497,7 @@ def import_counts(client, counts, when, state_dir, report, apply=False):
                         else:
                             row[key] = 'would_update' if any(
                                 qbo_money(row[target], target) != money(row['old_' + target[7:]], target)
-                                for target, *_ in PRICE_FIELDS if target in row) else 'unchanged'
+                                for target, *_ in PRICE_FIELDS if target in row and not marked.get(target[7:])) else 'unchanged'
                     elif key == 'quantity_result':
                         row[key] = 'error'
                         row[key] = execute(client, row, when, identifier, ledger, path)
@@ -422,10 +517,19 @@ def import_counts(client, counts, when, state_dir, report, apply=False):
             LOG.info('SKU %r: %s', row['sku'], import_log_details(row))
         writer.writerow(row)
         report.flush()
+        if apply and progress is not None:
+            progress(row)
     proposed = sum(row['result'] == 'would_update' for row in plan)
     LOG.info('%s: %d inventory rows, %d proposed, %d updated, %d errors; quantity batch %s',
              'APPLY' if apply else 'DRY RUN', len(plan), proposed, changed, errors, batch_id[:12])
-    return 1 if errors or preflight_failed else 0
+    result = 1 if errors or preflight_failed else 0
+    if apply and result == 0 and progress is not None:
+        for path in (state_path, price_path):
+            path.unlink(missing_ok=True)
+            if legacy_dir is not None:
+                (Path(legacy_dir) / path.name).unlink(missing_ok=True)
+        LOG.info('CSV imported flags saved; completed temporary recovery state removed')
+    return result
 
 
 def run_stock_import(path, when, apply=False, sku_column='SKU', quantity_column='Quantity on Hand', update='quantity'):
@@ -434,11 +538,16 @@ def run_stock_import(path, when, apply=False, sku_column='SKU', quantity_column=
         when = adjustment_date(when)
         selected = update_fields(update)
         LOG.info('Selected CSV updates: %s', ','.join(selected))
+        progress = CsvProgress(path) if apply else None
         counts, skipped = read_counts(path, when, sku_column, quantity_column, update=selected)
+        if progress is not None:
+            progress.check()
         LOG.info('Read %d inventory rows; skipped %d non-stock/service or empty rows; adjustment date %s', len(counts), skipped, when)
         directory = APP_DIR / 'logs/stock-import'
         directory.mkdir(parents=True, exist_ok=True, mode=0o700)
-        fd = os.open(directory / 'import.lock', os.O_CREAT | os.O_RDWR, 0o600)
+        temporary = APP_DIR / 'tmp/stock-import'
+        temporary.mkdir(parents=True, exist_ok=True, mode=0o700)
+        fd = os.open(temporary / 'import.lock', os.O_CREAT | os.O_RDWR, 0o600)
         with os.fdopen(fd, 'a') as lock:
             try:
                 fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -450,7 +559,8 @@ def run_stock_import(path, when, apply=False, sku_column='SKU', quantity_column=
             fd = os.open(report_path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
             LOG.info('%s; report: %s', 'APPLY' if apply else 'DRY RUN (no QuickBooks writes)', report_path)
             with os.fdopen(fd, 'w', newline='') as report:
-                return import_counts(client, counts, when, directory, report, apply)
+                return import_counts(client, counts, when, temporary, report, apply,
+                                     progress=progress, legacy_dir=directory)
     except SyncError as error:
         LOG.error('Stock import stopped: %s', error)
     except (OSError, ValueError, KeyError, TypeError) as error:

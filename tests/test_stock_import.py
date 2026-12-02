@@ -535,5 +535,156 @@ class PriceImportTests(unittest.TestCase):
         self.client.update.assert_not_called()
 
 
+class CsvProgressTests(unittest.TestCase):
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        self.root = Path(self.temp.name)
+        self.path = self.root / 'stocktake.csv'
+        self.state = self.root / 'tmp'
+        self.state.mkdir()
+        self.client = Mock(realm='123')
+        self.client.inventory.return_value = [item()]
+        self.client.item.return_value = item()
+        self.client.update.return_value = item(qty=9)
+        self.write([['BB-1', 'Stock', '9', '10.5', '35']])
+
+    def write(self, rows, extra_headers=()):
+        with self.path.open('w', encoding='utf-8-sig', newline='') as handle:
+            writer = csv.writer(handle)
+            writer.writerow(['SKU', 'Type', 'Quantity on Hand', 'Purchase Cost', 'Sales Price / Rate', *extra_headers])
+            writer.writerows(rows)
+
+    def csv_rows(self):
+        with self.path.open(encoding='utf-8-sig', newline='') as handle:
+            return list(csv.DictReader(handle))
+
+    def run_import(self, apply=True, update='quantity', progress=None, legacy_dir=None):
+        callback = (progress or app.CsvProgress(self.path)) if apply else None
+        counts, _ = app.read_counts(self.path, WHEN, update=update)
+        report = io.StringIO()
+        code = app.import_counts(self.client, counts, WHEN, self.state, report,
+                                 apply, progress=callback, legacy_dir=legacy_dir)
+        return code, list(csv.DictReader(io.StringIO(report.getvalue())))
+
+    def test_completed_import_marks_source_and_removes_only_its_recovery_json(self):
+        unrelated = self.state / 'other-import.json'
+        unrelated.write_text('{}')
+        self.assertEqual(self.run_import()[0], 0)
+        source = self.csv_rows()[0]
+        self.assertEqual(source['Quantity Imported'], 'Yes')
+        self.assertEqual(source['Cost Imported'], '')
+        self.assertEqual(source['Price Imported'], '')
+        self.assertEqual(list(self.state.glob('*.json')), [unrelated])
+        self.assertTrue(self.path.read_bytes().startswith(b'\xef\xbb\xbf'))
+        self.client.inventory.return_value = [item(qty=8)]
+        self.assertEqual(self.run_import()[1][0]['quantity_result'], 'already_applied')
+        self.client.update.assert_called_once()
+
+    def test_dry_run_does_not_change_csv_or_add_flags(self):
+        before = self.path.read_bytes()
+        self.assertEqual(self.run_import(apply=False)[0], 0)
+        self.assertEqual(self.path.read_bytes(), before)
+        self.assertEqual(list(self.state.glob('*.json')), [])
+        self.client.update.assert_not_called()
+
+    def test_partial_failure_marks_only_successful_field_and_resumes_saved_request(self):
+        self.client.item.side_effect = [item(), item(qty=9)]
+        self.client.update.side_effect = [item(qty=9), app.SyncError('timeout')]
+        self.assertEqual(self.run_import(update='quantity,cost')[0], 1)
+        pending = self.client.update.call_args
+        self.assertEqual(self.csv_rows()[0]['Quantity Imported'], 'Yes')
+        self.assertEqual(self.csv_rows()[0]['Cost Imported'], '')
+        self.assertTrue(list(self.state.glob('*.json')))
+        self.client.inventory.return_value = [item(qty=8)]
+        updated = item(qty=8)
+        updated['PurchaseCost'] = 10.5
+        self.client.update.side_effect = None
+        self.client.update.return_value = updated
+        self.assertEqual(self.run_import(update='quantity,cost')[0], 0)
+        self.assertEqual(self.client.update.call_args, pending)
+        self.assertEqual(self.csv_rows()[0]['Cost Imported'], 'Yes')
+        self.assertEqual(list(self.state.glob('*.json')), [])
+
+    def test_previous_cost_flag_excludes_cost_from_combined_price_update(self):
+        self.write([['BB-1', 'Stock', '9', '10.5', '35', 'Yes']], ['Cost Imported'])
+        current = item()
+        current['PurchaseCost'] = 20
+        self.client.inventory.return_value = [current]
+        self.client.item.return_value = current
+        updated = copy.deepcopy(current)
+        updated['UnitPrice'] = 35
+        self.client.update.return_value = updated
+        self.assertEqual(self.run_import(update='cost,price')[0], 0)
+        payload = self.client.update.call_args.args[0]
+        self.assertNotIn('PurchaseCost', payload)
+        self.assertNotIn('QtyOnHand', payload)
+        self.assertEqual(self.csv_rows()[0]['Price Imported'], 'Yes')
+
+    def test_csv_write_failure_keeps_recovery_state_and_never_repeats_completed_write(self):
+        failed = Mock(side_effect=OSError('disk full'))
+        with self.assertRaises(OSError): self.run_import(progress=failed)
+        self.assertTrue(list(self.state.glob('*.json')))
+        self.assertNotIn('Quantity Imported', self.csv_rows()[0])
+        self.client.inventory.return_value = [item(qty=8)]
+        self.assertEqual(self.run_import()[0], 0)
+        self.client.update.assert_called_once()
+        self.assertEqual(list(self.state.glob('*.json')), [])
+
+    def test_external_csv_edits_are_not_overwritten(self):
+        progress = app.CsvProgress(self.path)
+        original = self.path.read_bytes()
+        edited = original.replace(b'BB-1', b'BB-EDITED')
+        def callback(row):
+            self.path.write_bytes(edited)
+            progress(row)
+        with self.assertRaisesRegex(app.SyncError, 'CSV changed'):
+            self.run_import(progress=callback)
+        self.assertEqual(self.path.read_bytes(), edited)
+        self.assertTrue(list(self.state.glob('*.json')))
+
+    def test_legacy_log_state_is_backfilled_into_flags_before_cleanup(self):
+        counts, _ = app.read_counts(self.path, WHEN)
+        legacy = self.root / 'logs'
+        legacy.mkdir()
+        self.assertEqual(app.import_counts(self.client, counts, WHEN, legacy, io.StringIO(), True), 0)
+        self.client.inventory.return_value = [item(qty=8)]
+        self.assertEqual(self.run_import(legacy_dir=legacy)[0], 0)
+        self.assertEqual(self.csv_rows()[0]['Quantity Imported'], 'Yes')
+        self.client.update.assert_called_once()
+        self.assertEqual(list(legacy.glob('*.json')), [])
+
+    def test_clearing_flag_creates_fresh_request_ids_for_a_new_intentional_import(self):
+        self.assertEqual(self.run_import()[0], 0)
+        original_id = self.client.update.call_args.args[1]
+        self.write([['BB-1', 'Stock', '9', '10.5', '35']])
+        self.client.inventory.return_value = [item(qty=8)]
+        self.client.item.return_value = item(qty=8)
+        self.assertEqual(self.run_import()[0], 0)
+        self.assertNotEqual(self.client.update.call_args.args[1], original_id)
+        self.assertEqual(self.client.update.call_count, 2)
+
+    def test_imported_flag_cannot_hide_a_pending_request(self):
+        self.client.update.side_effect = app.SyncError('timeout')
+        self.assertEqual(self.run_import()[0], 1)
+        self.write([['BB-1', 'Stock', '9', '10.5', '35', 'Yes']], ['Quantity Imported'])
+        self.client.update.reset_mock()
+        self.assertEqual(self.run_import()[0], 1)
+        self.client.update.assert_not_called()
+        self.assertTrue(list(self.state.glob('*.json')))
+
+    def test_cli_uses_temporary_recovery_but_keeps_csv_report(self):
+        with patch('stock_import.APP_DIR', self.root), patch('stock_import.StockImportClient', return_value=self.client):
+            self.assertEqual(app.run_stock_import(self.path, WHEN, apply=True), 0)
+        self.assertEqual(self.csv_rows()[0]['Quantity Imported'], 'Yes')
+        self.assertEqual(list((self.root / 'tmp/stock-import').glob('*.json')), [])
+        self.assertEqual(len(list((self.root / 'logs/stock-import').glob('*.csv'))), 1)
+
+    def test_unwritable_csv_fails_before_connecting_to_quickbooks(self):
+        with patch('stock_import.tempfile.mkstemp', side_effect=OSError('read only')), patch('stock_import.StockImportClient') as client:
+            self.assertEqual(app.run_stock_import(self.path, WHEN, apply=True), 1)
+        client.assert_not_called()
+
+
 if __name__ == '__main__':
     unittest.main()
