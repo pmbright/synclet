@@ -123,17 +123,27 @@ class Synclet:
             print(f"=== Sync finished at {end_time:%Y-%m-%d %H:%M:%S}; duration: {end_time - start_time} ===\n")
 
 
+def import_update_argument(value):
+    from stock_import import update_fields, SyncError
+    try:
+        return update_fields(value)
+    except SyncError as error:
+        raise argparse.ArgumentTypeError(str(error)) from None
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     commands = parser.add_subparsers(dest='command', required=True)
     commands.add_parser('sync', help='Run one scheduled invoice sync')
     stock = commands.add_parser('stock-sync', help='Preview QuickBooks stock updates (no writes by default)')
-    stock.add_argument('--apply', action='store_true', help='Write stock quantities to Magento')
+    stock.add_argument('--apply', action='store_true', help='Write stock quantities, base sales prices and costs to Magento')
     stock.add_argument('--sku', action='append', dest='skus', help='Limit to this SKU; may be repeated')
-    importing = commands.add_parser('stock-import', help='Preview importing CSV stock totals into existing QuickBooks products')
+    importing = commands.add_parser('stock-import', help='Preview CSV stock quantities, purchase costs and sales prices for QBO inventory products')
     importing.add_argument('file', help='CSV file, such as a QuickBooks product export')
     importing.add_argument('--date', required=True, help='Inventory adjustment date: YYYY-MM-DD or DD/MM/YYYY')
-    importing.add_argument('--apply', action='store_true', help='Write CSV quantities to QuickBooks, then sync QuickBooks stock to Magento')
+    importing.add_argument('--update', type=import_update_argument, default='quantity',
+                           help='Fields to import: quantity, cost, price, or a comma-separated list (default: quantity)')
+    importing.add_argument('--apply', action='store_true', help='Write selected CSV values to QBO; quantity imports then sync stock to Magento')
     importing.add_argument('--sku-column', default='SKU', help='CSV SKU column heading')
     importing.add_argument('--quantity-column', default='Quantity on Hand', help='CSV quantity column heading')
     args = parser.parse_args(argv)
@@ -143,8 +153,9 @@ def main(argv=None):
     if args.command == 'stock-import':
         from stock_import import run_stock_import
         result = run_stock_import(args.file, args.date, apply=args.apply,
-                                  sku_column=args.sku_column, quantity_column=args.quantity_column)
-        if result or not args.apply:
+                                  sku_column=args.sku_column, quantity_column=args.quantity_column,
+                                  update=args.update)
+        if result or not args.apply or 'quantity' not in args.update:
             return result
         from stock_sync import run_stock_sync
         log = logging.getLogger('stock-import')

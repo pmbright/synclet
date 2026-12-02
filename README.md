@@ -1,15 +1,79 @@
 # Synclet
 
-Synclet runs a Magento-to-QuickBooks invoice sync or pulls QuickBooks stock into
-Magento, then exits. It is scheduled by cron; it is not a daemon or an installed
-Python package.
+Synclet runs a Magento-to-QuickBooks invoice sync or pulls QuickBooks quantities,
+base sales prices and costs into Magento, then exits. It is scheduled by cron;
+it is not a daemon or an installed Python package.
 
-```cron
-0 * * * * cd /home/rocky/synclet && flock -n /tmp/synclet.lock /usr/bin/python synclet.py sync >> /home/rocky/synclet/logs/synclet.log 2>&1
+**QuickBooks Online (QBO) is the inventory master and source of truth for stock
+quantities, purchase costs and base sales prices.** Magento receives those values
+from QBO. Make stock and pricing corrections in QBO, or use an approved CSV import
+to update QBO first. Changes made only in Magento can be overwritten by the next
+QBO-to-Magento sync.
+
+The two flows are:
+
+- **Orders/invoices: Magento → QBO.** Export eligible Magento orders as QBO invoices.
+- **Inventory/prices/costs: QBO → Magento.** Copy the current master values from QBO;
+  `stock-sync` never sends Magento catalog values back into QBO.
+
+A stocktake follows **CSV → QBO → Magento**. The CSV import updates the selected
+fields in QBO. A quantity import then runs the Magento sync automatically; after
+a cost/price-only import, run `stock-sync --apply` or let the next scheduled job
+propagate QBO's values to Magento.
+
+## Example commands
+
+Run from the deployed application directory with its `.env` and shared QBO token
+file in place. All examples use the cron lock and **append** output to the existing
+log. Commands containing `--apply`, and the invoice `sync` command, perform live writes.
+
+```sh
+cd /home/rocky/synclet
+
+# Live invoice sync: Magento orders -> QBO invoices.
+flock -n /tmp/synclet.lock /usr/bin/python synclet.py sync >> logs/synclet.log 2>&1
+
+# Read-only preview: compare Magento with QBO's master quantities, prices and costs.
+flock -n /tmp/synclet.lock /usr/bin/python synclet.py stock-sync >> logs/synclet.log 2>&1
+
+# Live catalog sync: apply QBO's master quantities, prices and costs to Magento.
+flock -n /tmp/synclet.lock /usr/bin/python synclet.py stock-sync --apply >> logs/synclet.log 2>&1
+
+# Read-only CSV preview: purchase costs only; quantities and sales prices are excluded.
+flock -n /tmp/synclet.lock /usr/bin/python synclet.py stock-import \
+  /home/rocky/tmp/bbwear-products-20261122-james.csv --date 30/11/2026 --update cost \
+  >> logs/synclet.log 2>&1
+
+# Live CSV import: apply purchase costs to QBO only after reviewing the preview.
+flock -n /tmp/synclet.lock /usr/bin/python synclet.py stock-import \
+  /home/rocky/tmp/bbwear-products-20261122-james.csv --date 30/11/2026 --update cost --apply \
+  >> logs/synclet.log 2>&1
+
+# Read-only CSV preview: select both costs and sales prices, leaving quantities alone.
+flock -n /tmp/synclet.lock /usr/bin/python synclet.py stock-import \
+  /home/rocky/tmp/bbwear-products-20261122-james.csv --date 30/11/2026 --update cost,price \
+  >> logs/synclet.log 2>&1
+
+# Inspect recent output, or follow it while a job runs.
+tail -n 50 logs/synclet.log
+tail -f logs/synclet.log
 ```
 
-The invoice command and external `flock` remain unchanged. Stock synchronization
-is now part of this directory and is invoked separately with `stock-sync`.
+For other imports use `--update quantity`, `--update price`, or
+`--update quantity,cost,price`. Omitting `--update` selects **quantity only**.
+Replace the example CSV path and date for a new stocktake. Successful imports add
+per-field imported flags to that CSV; rerunning the marked file skips completed
+fields. Recovery JSON is temporary and is deleted after success. Detailed previews and results are saved in `logs/stock-import/`
+and `logs/stock-sync/`.
+
+## Scheduled runs
+
+```cron
+*/30 * * * * cd /home/rocky/synclet && flock -n /tmp/synclet.lock /bin/sh -c '/usr/bin/python synclet.py sync && /usr/bin/python synclet.py stock-sync --apply' >> /home/rocky/synclet/logs/synclet.log 2>&1
+```
+
+The cron runs at :00 and :30, with stock sync following a successful invoice sync.
+Both commands share the external `flock` and append to the same log.
 
 ## How a run works
 
@@ -100,8 +164,7 @@ Credentials, tokens, logs, and generated data remain ignored by Git.
 
 Retain the server's `.env`, token file, logs, database and existing export history.
 Install `requirements.txt` using `/usr/bin/python`, the interpreter in the cron
-entry. The `synclet.py sync` invocation requires no cron changes. The new version
-has not been deployed to the server by this cleanup.
+entry. The `synclet.py sync` invocation still runs the existing invoice process.
 
 The old `src/` application, package/service installer, CSV exporter, stock scaffolding,
 format-conversion utilities, and auxiliary CLI commands were removed. In particular,
@@ -111,7 +174,7 @@ The original code remains in Git history.
 
 ## Stock synchronization
 
-Stock uses the same QuickBooks connection, company and token file as the invoice
+**QBO is the master; the sync direction is QBO → Magento.** Stock uses the same QuickBooks connection, company and token file as the invoice
 exporter. It reads all active QuickBooks `Inventory` items and matches `Sku` exactly
 to Magento SKU. BBwear keeps the QuickBooks Product/Service Name and SKU equal to
 Magento SKU; no separate mapping is needed. Only the QuickBooks SKU field is used
@@ -127,8 +190,9 @@ MAGENTO_ACCESS_TOKEN=your_magento_integration_access_token
 STOCK_REPORT_DIR=logs/stock-sync
 ```
 
-Create and activate a Magento integration with `Magento_Catalog::catalog_inventory`
-and `Magento_Catalog::products` permissions. On this site, Itoris renames the
+Create and activate a Magento integration with `Magento_Catalog::catalog_inventory`,
+`Magento_Catalog::products` and `Magento_Catalog::catalog` permissions (the latter
+covers the dedicated price/cost endpoints). On this site, Itoris renames the
 top-level Catalog permission to Products, so the tree is Products > Inventory >
 Products. This implementation sends a bearer token. Magento must have **Stores >
 Configuration > Services > OAuth > Consumer Settings > Allow OAuth Access Tokens
@@ -145,7 +209,8 @@ python synclet.py stock-sync --sku BB-101-S --sku BB-101-M
 ```
 
 The default is a dry run: Magento is read but not changed. QuickBooks token refresh
-may still update the shared local token file. Add `--apply` to write quantities:
+may still update the shared local token file. Add `--apply` to write quantities,
+base sales prices and purchase costs together; no field-selection option is needed:
 
 ```sh
 flock -n /tmp/synclet.lock /usr/bin/python synclet.py stock-sync --apply
@@ -155,20 +220,34 @@ Behaviour:
 
 - Copy `QtyOnHand` as an absolute stock quantity. Zero and negative values are
   included. Negative stock is out of stock unless backorders/thresholds permit it.
+- Copy QBO `UnitPrice` to Magento's base sales price and `PurchaseCost` to its cost
+  attribute, using the dedicated `/products/base-prices` and `/products/cost` APIs
+  at default store scope (`store_id: 0`). Special/tier prices, discounts, tax classes
+  and unrelated product attributes are not edited.
+- BBwear's catalog prices include tax and its costs exclude tax. Check QBO's
+  corresponding includes-tax flags before monetary writes. A different basis is
+  reported for that field rather than silently converted; other fields can still
+  sync. A tax-exempt Magento product (`tax_class_id=0`) has no sales-price basis
+  ambiguity. QBO omitted monetary fields mean zero. Invalid/non-finite or negative
+  amounts stop preflight. Targets are rounded half-up to Magento's six decimal
+  places so repeat runs do not continually rewrite higher-precision QBO values.
 - Preserve Magento backorders, stock-management settings and minimum quantity
-  thresholds. Skip parent products and products with stock management disabled.
+  thresholds. Skip parent products. Products with stock management disabled still
+  receive price/cost updates; only their quantity is skipped.
 - Fetch and validate the whole QuickBooks item list before any Magento write.
   Duplicate SKUs, repeated IDs or invalid quantities abort before updates. A
   requested `--sku` absent from active QBO inventory also aborts rather than zeroing it.
 - Missing QuickBooks SKUs and unmatched Magento products are reported as errors.
   Other valid matches can still update. Products absent from QuickBooks are untouched.
-- Write only changed quantities/statuses. Do not create products, invoices or stock
+- Write only changed quantities/statuses, prices and costs. Do not create products, invoices or stock
   tracking database tables. Uncertain write failures are reported without automatic replay.
-- Create a timestamped CSV report of old/new quantities, statuses and results under
+- Create a timestamped CSV report of old/new quantities, prices, costs and per-field results under
   `logs/stock-sync/`, with owner-only file permissions. Configure retention separately.
 - Return 0 on success and 1 for failed/skipped mappings or API errors. The report
   and log indicate partial failures. A local report-directory lock prevents
   simultaneous stock commands using the same directory.
+
+The monetary endpoints are described in [Adobe's catalog pricing API documentation](https://developer.adobe.com/commerce/webapi/rest/modules/catalog/catalog-pricing).
 
 Use the **same external `/tmp/synclet.lock`** as invoices when scheduling stock.
 That also serializes with the existing invoice deployment while it is still running
@@ -186,65 +265,126 @@ only after a successful invoice sync reduces this window, but orders arriving
 between the two snapshots can still be affected. This version does not claim to
 calculate allocations for pending/unexported orders.
 
-Once quantities have been checked and you choose to enable hourly updates, a
-combined cron command can replace the invoice-only entry (it has not been installed):
+The server runs invoice sync followed by stock sync every half hour, at :00 and :30:
 
 ```cron
-0 * * * * cd /home/rocky/synclet && flock -n /tmp/synclet.lock /bin/sh -c '/usr/bin/python synclet.py sync && /usr/bin/python synclet.py stock-sync --apply' >> /home/rocky/synclet/logs/synclet.log 2>&1
+*/30 * * * * cd /home/rocky/synclet && flock -n /tmp/synclet.lock /bin/sh -c '/usr/bin/python synclet.py sync && /usr/bin/python synclet.py stock-sync --apply' >> /home/rocky/synclet/logs/synclet.log 2>&1
 ```
 
 Preview the CSV first, especially zero quantities and backorders, before enabling
 `--apply` for all products. A missing Magento REST token fails before QuickBooks
 authentication is attempted.
 
-## Import counted stock from a spreadsheet CSV
+## Import stock, purchase costs and sales prices from CSV
 
-`stock-import` reads a CSV file and **replaces** the quantities on existing active
-QuickBooks inventory products, matched by SKU. It never creates products and does
-not import spreadsheet prices, costs, descriptions or account mappings. The
-current QuickBooks item is read immediately before an update, preserving those
-existing fields and using its `SyncToken` to detect concurrent edits.
+This is a controlled update to the **QBO inventory master**, not an import into
+Magento. QBO remains the source for the subsequent Magento sync.
 
-For the supplied file, preview the 30 November 2026 stock count with:
+`stock-import` reads a CSV file and **replaces** quantities, purchase costs and
+sales prices on existing active QuickBooks inventory products, matched by SKU.
+It never creates products. Use `--update` to select what to import; the default
+is **quantity only**, preserving the original command's behaviour.
+
+| Option | Selected values |
+| --- | --- |
+| `--update quantity` | Stock quantities only (default) |
+| `--update cost` | Purchase costs only |
+| `--update price` | Sales prices only |
+| `--update cost,price` | Costs and prices, leaving quantities untouched |
+| `--update quantity,cost,price` | All three |
+
+`--update=cost,price` is equivalent to `--update cost,price`. Unselected columns
+are ignored, including their validation and quantity as-of dates. Only selected
+columns are required. `Purchase Cost` updates QBO's `PurchaseCost`;
+`Sales Price / Rate` updates `UnitPrice`. Blank cells leave selected values
+unchanged; an explicit `0` sets zero. Costs and prices
+must be nonnegative, finite decimal numbers no greater than 99999999999. Decimal
+precision such as `9.9029` is retained; amounts are not rounded to two places.
+QBO stores monetary values to seven decimal places. Higher-precision CSV amounts
+are rounded half-up to that limit; reports retain the raw `target_cost`/`target_price`
+alongside `effective_cost`/`effective_price`. Existing pending requests keep their
+original payload and request ID when resumed. See [Intuit's product import field
+limits](https://plugin-qbo.intuit.com/qbo-ush/helpcontent/production/119/en_US/QBO_Essentials/Content/Topics/admin/help_admin_import_ps_which_fields.htm).
+Descriptions, tax settings and account mappings remain unchanged. When a supplied
+price/cost has an includes-tax flag in the CSV, it must match QBO's current setting;
+a mismatch stops preflight for review rather than silently changing tax treatment.
+
+Since the supplied stock count has already been imported, preview costs and
+prices alone with:
 
 ```sh
 cd /home/rocky/synclet
 flock -n /tmp/synclet.lock /usr/bin/python synclet.py stock-import \
-  /home/rocky/tmp/bbwear-products-20261122-james.csv --date 30/11/2026
+  /home/rocky/tmp/bbwear-products-20261122-james.csv --date 30/11/2026 --update cost,price
 ```
 
 Add `--apply` to write after reviewing the CSV report. After a successful live
-import, the command immediately runs a full QBO-to-Magento stock sync with writes
-enabled. Dry runs and failed imports do not start the Magento sync. ISO dates such as
+import that includes `quantity`, the command immediately runs a full
+QBO-to-Magento stock sync with writes enabled. This follow-up updates Magento
+quantity, base price and cost from current QBO values. Cost/price-only imports, dry runs and failed
+imports do not start the Magento sync. ISO dates such as
 `--date 2026-11-30` are also accepted. To append progress and the final summary
 to the existing application log when applying:
 
 ```sh
 flock -n /tmp/synclet.lock /usr/bin/python synclet.py stock-import \
-  /home/rocky/tmp/bbwear-products-20261122-james.csv --date 30/11/2026 --apply \
+  /home/rocky/tmp/bbwear-products-20261122-james.csv --date 30/11/2026 --update cost,price --apply \
   >> logs/synclet.log 2>&1
 ```
 
 Run this from the application directory, with `logs/` already present.
-The date must not be in the future or precede
-the item's inventory start date. Per-row `Quantity as-of Date` values, if present,
-must agree with `--date`. This sets the supplied totals and dates the adjustment;
+The date must not be in the future. For selected quantities it must not precede
+the item's inventory start date; per-row `Quantity as-of Date` values, if present,
+must agree with `--date`. For cost/price-only imports the date identifies the retry
+batch; it does not backdate product prices. A quantity import sets the supplied totals and dates the adjustment;
 it does not calculate a historical stock balance or deduct subsequent sales from
 the spreadsheet count.
 
 Default columns are `SKU` and `Quantity on Hand`. Set `--sku-column` and
 `--quantity-column` for other headings. `Type=Stock`/`Inventory` rows are included;
-`Service` and `Non-stock` rows are skipped. Blank stock quantities are also skipped
-with a warning and leave the item unchanged; they never mean zero. Invalid numbers,
+`Service` and `Non-stock` rows are skipped. Blank stock quantities leave quantity
+unchanged, while any supplied price/cost on that inventory row can still be imported.
+Rows with no quantity, price or cost are skipped. Blank cells never mean zero. Invalid numbers,
 duplicate CSV SKUs, missing/ambiguous QBO matches and invalid dates are errors.
 Any preflight error prevents all writes. Zero, negative and fractional counts
 are supported. There is no Excel workbook reader; export `.xlsx`/`.xls` files as CSV.
 
-Reports and private per-import state are stored under `logs/stock-import/`. The
-identity includes the company, date and complete set of SKU/count pairs. Completed
-rows, including rows already matching the count, are not applied again on a rerun
-of that same stocktake. **Retain the JSON state files**: they prevent stale counts
-being reapplied after later sales. State/report files contain no OAuth tokens.
+CSV reports remain under `logs/stock-import/`. The **source CSV itself** receives
+`Quantity Imported`, `Cost Imported` and `Price Imported` columns. `Yes` means
+that field was imported successfully or already matched QBO. Only selected,
+nonblank fields are marked. A partial failure marks completed fields and leaves
+failed fields unmarked. Subsequent runs skip marked fields, even if QBO has
+changed after later sales. Dry runs never alter the CSV or its flags.
+
+Recovery JSON lives in `tmp/stock-import/`, not in the logs or database. It records
+pending request IDs and exact payloads so an interrupted QBO write can be resumed
+safely. **Keep it while an import is failed or incomplete.** After every selected
+field succeeds and its CSV flag is saved, the command deletes that import's JSON.
+Other incomplete imports are left alone; the shared lock file remains in place.
+Older matching JSON under `logs/stock-import/` is still recognised, used to backfill
+CSV flags, and removed only once that import finishes successfully.
+
+The CSV is rewritten atomically after successful rows, preserving its data columns,
+encoding/BOM and file permissions. If it is edited during the run, the importer
+stops rather than overwriting those edits; completed QBO requests remain recorded
+for recovery. Do not edit the file or delete recovery files during an incomplete
+import. If a completed CSV is reused for new values, **clear the corresponding
+imported flags first**. Keep the marked copy for retries; an unmarked copy is a
+new import once its temporary state has been cleaned up. New intentional imports
+use fresh request IDs; retries keep the original IDs. A completed, disposable
+stocktake CSV can then be discarded—no permanent import history is required.
+
+Import log lines name each field explicitly, for example:
+`quantity: not selected; price: not selected; cost: 69.30 -> 71.03 (updated)`.
+The dry-run CSV shows old and target quantity, sales price and purchase cost,
+with separate `quantity_result` and `price_result` columns. Completed quantities
+can show `already_applied` while new prices show `would_update`. Price-only
+updates use a sparse Item request without `QtyOnHand` or `InvStartDate`; they
+change product defaults, not the historical valuation of the stocktake. A product
+needing quantity and price changes is updated in two stages with a fresh read and
+`SyncToken` for each. If the price stage fails, the completed quantity remains
+protected and the pending price request can be resumed. A failed/partial import
+does not start the Magento sync.
 
 Each write's payload and stable QuickBooks `requestid` are saved before sending it.
 An interrupted run resumes the original pending request with the same payload/ID,
@@ -253,7 +393,7 @@ are reported and successfully applied rows are skipped when rerun. Unexpected AP
 responses or a reused request rejected by QBO require review; a nonzero exit code
 means the import did not fully complete. Do not delete state files to force retries.
 
-For this UK installation, the implementation targets the Item resource with `QtyOnHand` and
+For quantity updates in this UK installation, the implementation targets the Item resource with `QtyOnHand` and
 the adjustment date in `InvStartDate`, preserving the rest of the read item and
 using `include=donotupdateaccountontxns`. The 30 November 2026 stocktake was
 successfully applied: 158 products updated with no errors, and a fresh read of
@@ -266,13 +406,13 @@ adjustment, not a supplier bill or purchase receipt. References:
 [Inventory Adjustment limits](https://static.developer.intuit.com/output_html/qbo/docs/workflows/manage-inventory/inventory-adjustment.html),
 [request IDs](https://static.developer.intuit.com/output_html/qbo/docs/learn/learn-basic-field-definitions.html).
 
-Use the same external `/tmp/synclet.lock` as the hourly invoice/stock jobs; it stays
+Use the same external `/tmp/synclet.lock` as the scheduled invoice/stock jobs; it stays
 held across both the import and the follow-up Magento sync. Both stages write to
 the same redirected log and keep their own CSV reports. A Magento sync failure
 returns a nonzero exit code even though the QBO import succeeded; review the
-stock-sync report and retry `stock-sync --apply` as needed. Previously completed
-import rows remain protected by their JSON state. A successful rerun of the same
-import also runs the Magento sync using current QBO quantities. No import schedule
+stock-sync report and retry `stock-sync --apply` as needed; that sync reads current QBO values and needs no recovery JSON. Previously completed
+import rows remain protected by their CSV flags. A successful rerun of the same
+quantity import also runs the Magento sync using current QBO quantities. No import schedule
 is installed automatically.
 
 ## Offline tests
