@@ -1,15 +1,16 @@
 # Synclet
 
-Synclet runs a Magento-to-QuickBooks invoice sync or pulls QuickBooks stock into
+Synclet runs a Magento-to-QuickBooks invoice sync or pulls QuickBooks quantities,
+base sales prices and costs into
 Magento, then exits. It is scheduled by cron; it is not a daemon or an installed
 Python package.
 
 ```cron
-0 * * * * cd /home/rocky/synclet && flock -n /tmp/synclet.lock /usr/bin/python synclet.py sync >> /home/rocky/synclet/logs/synclet.log 2>&1
+*/30 * * * * cd /home/rocky/synclet && flock -n /tmp/synclet.lock /bin/sh -c '/usr/bin/python synclet.py sync && /usr/bin/python synclet.py stock-sync --apply' >> /home/rocky/synclet/logs/synclet.log 2>&1
 ```
 
-The invoice command and external `flock` remain unchanged. Stock synchronization
-is now part of this directory and is invoked separately with `stock-sync`.
+The cron runs at :00 and :30, with stock sync following a successful invoice sync.
+Both commands share the external `flock` and append to the same log.
 
 ## How a run works
 
@@ -100,8 +101,7 @@ Credentials, tokens, logs, and generated data remain ignored by Git.
 
 Retain the server's `.env`, token file, logs, database and existing export history.
 Install `requirements.txt` using `/usr/bin/python`, the interpreter in the cron
-entry. The `synclet.py sync` invocation requires no cron changes. The new version
-has not been deployed to the server by this cleanup.
+entry. The `synclet.py sync` invocation still runs the existing invoice process.
 
 The old `src/` application, package/service installer, CSV exporter, stock scaffolding,
 format-conversion utilities, and auxiliary CLI commands were removed. In particular,
@@ -183,6 +183,8 @@ Behaviour:
 - Return 0 on success and 1 for failed/skipped mappings or API errors. The report
   and log indicate partial failures. A local report-directory lock prevents
   simultaneous stock commands using the same directory.
+
+The monetary endpoints are described in [Adobe's catalog pricing API documentation](https://developer.adobe.com/commerce/webapi/rest/modules/catalog/catalog-pricing).
 
 Use the **same external `/tmp/synclet.lock`** as invoices when scheduling stock.
 That also serializes with the existing invoice deployment while it is still running
