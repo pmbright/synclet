@@ -16,6 +16,7 @@ from urllib.parse import quote, urlencode
 
 from config import APP_DIR, QBO_CONFIG
 from stock_sync import ApiError, Http, QuickBooks, SyncError
+from action_logging import logged_action
 
 LOG = logging.getLogger('stock-import')
 IMPORTED_COLUMNS = {'quantity': 'Quantity Imported', 'cost': 'Cost Imported', 'price': 'Price Imported'}
@@ -532,6 +533,7 @@ def import_counts(client, counts, when, state_dir, report, apply=False, progress
     return result
 
 
+@logged_action('CSV import to QBO', preview=True)
 def run_stock_import(path, when, apply=False, sku_column='SKU', quantity_column='Quantity on Hand', update='quantity'):
     logging.basicConfig(level=logging.INFO, format='%(asctime)s %(levelname)s %(message)s')
     try:
