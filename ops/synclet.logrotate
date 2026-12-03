@@ -2,7 +2,7 @@
 /home/rocky/synclet/logs/synclet.log {
     weekly
     maxsize 10M
-    rotate 7
+    rotate -1
     compress
     missingok
     notifempty
