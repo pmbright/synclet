@@ -11,8 +11,9 @@ from urllib.parse import quote, urlencode, urlsplit
 
 import requests
 
-from config import APP_DIR, QBO_CONFIG, STOCK_CONFIG
+from config import APP_DIR, CSV_REPORT_KEEP, QBO_CONFIG, STOCK_CONFIG
 from action_logging import logged_action
+from report_retention import prune_reports, report_limit
 
 LOG = logging.getLogger("stock-sync")
 
@@ -319,6 +320,7 @@ def flag(value):
 def run_stock_sync(apply=False, skus=None):
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
     try:
+        keep = report_limit(CSV_REPORT_KEEP)
         # Check Magento configuration before a QBO token refresh can occur.
         http = Http()
         magento = Magento(STOCK_CONFIG, http)
@@ -338,6 +340,7 @@ def run_stock_sync(apply=False, skus=None):
             fd = os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
             LOG.info("%s; report: %s", "APPLY" if apply else "DRY RUN (no Magento writes)", path)
             with os.fdopen(fd, "w", newline="") as report:
+                prune_reports(state, keep, active=path)
                 return sync(qbo, magento, report, apply=apply, skus=skus)
     except SyncError as error:
         LOG.error("Stock sync stopped: %s", error)

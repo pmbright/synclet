@@ -14,9 +14,10 @@ import tempfile
 import uuid
 from urllib.parse import quote, urlencode
 
-from config import APP_DIR, QBO_CONFIG
+from config import APP_DIR, CSV_REPORT_KEEP, QBO_CONFIG
 from stock_sync import ApiError, Http, QuickBooks, SyncError
 from action_logging import logged_action
+from report_retention import prune_reports, report_limit
 
 LOG = logging.getLogger('stock-import')
 IMPORTED_COLUMNS = {'quantity': 'Quantity Imported', 'cost': 'Cost Imported', 'price': 'Price Imported'}
@@ -537,6 +538,7 @@ def import_counts(client, counts, when, state_dir, report, apply=False, progress
 def run_stock_import(path, when, apply=False, sku_column='SKU', quantity_column='Quantity on Hand', update='quantity'):
     logging.basicConfig(level=logging.INFO, format='%(asctime)s %(levelname)s %(message)s')
     try:
+        keep = report_limit(CSV_REPORT_KEEP)
         when = adjustment_date(when)
         selected = update_fields(update)
         LOG.info('Selected CSV updates: %s', ','.join(selected))
@@ -561,6 +563,7 @@ def run_stock_import(path, when, apply=False, sku_column='SKU', quantity_column=
             fd = os.open(report_path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
             LOG.info('%s; report: %s', 'APPLY' if apply else 'DRY RUN (no QuickBooks writes)', report_path)
             with os.fdopen(fd, 'w', newline='') as report:
+                prune_reports(directory, keep, active=report_path, exclude=(path,))
                 return import_counts(client, counts, when, temporary, report, apply,
                                      progress=progress, legacy_dir=directory)
     except SyncError as error:
