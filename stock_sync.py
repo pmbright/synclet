@@ -12,6 +12,7 @@ from urllib.parse import quote, urlencode, urlsplit
 import requests
 
 from config import APP_DIR, QBO_CONFIG, STOCK_CONFIG
+from action_logging import logged_action
 
 LOG = logging.getLogger("stock-sync")
 
@@ -314,6 +315,7 @@ def flag(value):
     raise SyncError("Invalid Magento boolean stock setting")
 
 
+@logged_action('Stock sync from QBO to Magento', preview=True)
 def run_stock_sync(apply=False, skus=None):
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
     try:

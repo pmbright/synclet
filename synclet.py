@@ -8,6 +8,7 @@ import logging
 from config import EXPORT_ON_SYNC, QBO_CONFIG, QBO_DEBUG
 from database import Database
 from magento_api import MagentoAPI
+from action_logging import logged_action
 
 INITIAL_CREATED_TIME = '2026-01-01 00:00:00'
 INITIAL_UPDATED_TIME = '2026-05-20 08:52:31'
@@ -67,10 +68,9 @@ class Synclet:
             print(f"Warning: Could not record sync with metadata: {error}")
         self.db.record_sync(sync_type, orders_synced, last_order_time, True)
 
+    @logged_action('Invoice sync from Magento to QBO', boolean_result=True)
     def sync_orders(self):
         """Import Magento orders and export eligible, previously unexported invoices."""
-        start_time = datetime.now()
-        print(f"\n=== Sync started at {start_time:%Y-%m-%d %H:%M:%S} ===")
         sync_type = 'initial'
         connected = False
         try:
@@ -119,8 +119,6 @@ class Synclet:
             return False
         finally:
             self.db.disconnect()
-            end_time = datetime.now()
-            print(f"=== Sync finished at {end_time:%Y-%m-%d %H:%M:%S}; duration: {end_time - start_time} ===\n")
 
 
 def import_update_argument(value):

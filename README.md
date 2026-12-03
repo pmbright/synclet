@@ -75,6 +75,26 @@ and `logs/stock-sync/`.
 The cron runs at :00 and :30, with stock sync following a successful invoice sync.
 Both commands share the external `flock` and append to the same log.
 
+Every action uses matching start/finish banners with the same timestamped format.
+The banners name the direction, distinguish `LIVE` from `DRY RUN`, and include the
+outcome and elapsed time on completion, including failures. For example:
+
+```text
+--- Starting Invoice sync from Magento to QBO; mode=LIVE ---
+... invoice output ...
+--- Finished Invoice sync from Magento to QBO; mode=LIVE; result=completed; duration=3.2s ---
+--- Starting Stock sync from QBO to Magento; mode=LIVE ---
+... quantity, price and cost output ...
+--- Finished Stock sync from QBO to Magento; mode=LIVE; result=completed with errors; duration=360.0s ---
+```
+
+CSV imports use the same format with `CSV import to QBO`. Any automatic Magento
+sync after a quantity import gets its own stock-sync start/finish pair. A returned
+error status, including unmatched SKUs, is labelled `completed with errors`; an
+unexpected exception is labelled `failed`, and a keyboard interruption `interrupted`.
+Invoice stdout is flushed at the boundaries so redirected output stays between
+the correct banners. `action_logging.py` supplies the shared format.
+
 ## How a run works
 
 1. Connect to MariaDB and ensure the order/history tables exist.
