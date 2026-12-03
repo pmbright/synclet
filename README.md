@@ -446,9 +446,11 @@ timestamp/PID filenames are managed; hand-named comparisons, source spreadsheets
 symlinks and recovery JSON are not deleted. Cleanup happens for previews too.
 
 `ops/synclet.logrotate` rotates `logs/synclet.log` **weekly**, or earlier if it
-exceeds **10 MB**, keeps **seven gzip-compressed archives**, and creates the new
-log with mode 0600. Archives are named `synclet.log.1.gz` through
-`synclet.log.7.gz`. Older manually named historical logs are left alone.
+exceeds **10 MB**, keeps **all gzip-compressed archives indefinitely**, and creates
+the new log with mode 0600. `rotate -1` disables archive deletion; there is no
+age-based expiry. Archives are named `synclet.log.1.gz`, `synclet.log.2.gz`, and
+so on. Older manually named historical logs are left alone. CSV report retention
+remains separate and bounded by `CSV_REPORT_KEEP`.
 
 After deploying this version, retain the existing business cron entry and add:
 
