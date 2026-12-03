@@ -262,7 +262,8 @@ Behaviour:
 - Write only changed quantities/statuses, prices and costs. Do not create products, invoices or stock
   tracking database tables. Uncertain write failures are reported without automatic replay.
 - Create a timestamped CSV report of old/new quantities, prices, costs and per-field results under
-  `logs/stock-sync/`, with owner-only file permissions. Configure retention separately.
+  `logs/stock-sync/`, with owner-only file permissions. Retain the newest
+  `CSV_REPORT_KEEP` generated reports (default 336) in each report directory.
 - Return 0 on success and 1 for failed/skipped mappings or API errors. The report
   and log indicate partial failures. A local report-directory lock prevents
   simultaneous stock commands using the same directory.
@@ -434,6 +435,46 @@ stock-sync report and retry `stock-sync --apply` as needed; that sync reads curr
 import rows remain protected by their CSV flags. A successful rerun of the same
 quantity import also runs the Magento sync using current QBO quantities. No import schedule
 is installed automatically.
+
+## Report retention and log rotation
+
+`CSV_REPORT_KEEP=336` keeps approximately a week of half-hour stock-sync reports.
+The same limit applies separately to `logs/stock-sync/` and `logs/stock-import/`.
+Each new report prunes the oldest generated reports while holding the action's
+lock. The active report and any source CSV are protected. Only automatic
+timestamp/PID filenames are managed; hand-named comparisons, source spreadsheets,
+symlinks and recovery JSON are not deleted. Cleanup happens for previews too.
+
+`ops/synclet.logrotate` rotates `logs/synclet.log` **weekly**, or earlier if it
+exceeds **10 MB**, keeps **seven gzip-compressed archives**, and creates the new
+log with mode 0600. Archives are named `synclet.log.1.gz` through
+`synclet.log.7.gz`. Older manually named historical logs are left alone.
+
+After deploying this version, retain the existing business cron entry and add:
+
+```cron
+15 * * * * /usr/bin/python /home/rocky/synclet/ops/rotate_logs.py
+```
+
+The wrapper checks rotation hourly and uses `/tmp/synclet.lock`, so it skips an
+active sync and tries at the next check. It runs `logrotate` before opening the
+new log to append a rotation/error notice. It does not use `copytruncate`, and
+cron should **not redirect this wrapper's output into synclet.log** before it
+runs. `tmp/logrotate.status` records the rotation date; this is separate from
+temporary CSV-import recovery. `logrotate` must be installed (Rocky already has it).
+See `ops/crontab.example` for both entries; preserve any other user cron jobs.
+
+Manual check and archive viewing:
+
+```sh
+cd /home/rocky/synclet
+/usr/bin/python ops/rotate_logs.py
+zcat logs/synclet.log.1.gz | tail -n 50
+```
+
+The size threshold is checked hourly, so the active log can temporarily exceed
+10 MB between checks or while a sync holds the lock. No successful/incomplete
+import state is removed by log or report rotation.
 
 ## Offline tests
 

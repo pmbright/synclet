@@ -1,0 +1,10 @@
+# Run as rocky under /tmp/synclet.lock. Only rotate when no sync job is writing.
+/home/rocky/synclet/logs/synclet.log {
+    weekly
+    maxsize 10M
+    rotate 7
+    compress
+    missingok
+    notifempty
+    create 0600
+}

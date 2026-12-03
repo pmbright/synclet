@@ -10,6 +10,7 @@ load_dotenv(APP_DIR / '.env')
 MAGENTO_BASE_URL = os.getenv('MAGENTO_BASE_URL', 'https://www.bbwear.co.uk/onesaas_connect/index/index')
 MAGENTO_ACCESS_KEY = os.getenv('MAGENTO_ACCESS_KEY', '')
 PAGE_SIZE = int(os.getenv('PAGE_SIZE', 500))
+CSV_REPORT_KEEP = os.getenv('CSV_REPORT_KEEP', '336')
 DB_CONFIG = {
     'host': os.getenv('DB_HOST', 'localhost'),
     'port': int(os.getenv('DB_PORT', 3306)),

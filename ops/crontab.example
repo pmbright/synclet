@@ -1,0 +1,5 @@
+# Business jobs: unchanged, at :00 and :30.
+*/30 * * * * cd /home/rocky/synclet && flock -n /tmp/synclet.lock /bin/sh -c '/usr/bin/python synclet.py sync && /usr/bin/python synclet.py stock-sync --apply' >> /home/rocky/synclet/logs/synclet.log 2>&1
+
+# Check rotation hourly. The script locks first and opens the log after rotation.
+15 * * * * /usr/bin/python /home/rocky/synclet/ops/rotate_logs.py
