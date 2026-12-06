@@ -1,5 +1,7 @@
 # Synclet
 
+For a plain-English guide to what updates where, see [Synclet basics](SYNCLET-BASICS.md).
+
 Synclet runs a Magento-to-QuickBooks invoice sync or pulls QuickBooks quantities,
 base sales prices and costs into Magento, then exits. It is scheduled by cron;
 it is not a daemon or an installed Python package.
